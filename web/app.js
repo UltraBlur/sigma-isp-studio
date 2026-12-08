@@ -37,6 +37,11 @@ const state = {
   amount: 1,
   nativeSatOn: false,
   nativeSatLevel: 0,
+  nativeContrastOn: false,
+  nativeContrastLevel: 0,
+  nativeContrastTone: null,
+  nativeContrastSourceTone: null,
+  nativeContrastSeq: 0,
   view: 2,
   split: 0.5,
   displayMode: "srgb22",   // "srgb22" | "p3_22"
@@ -249,12 +254,18 @@ function effectiveHw() {
   const hw = state.hw;
   if (!hw) return null;
   const b = state.bypass;
-  if (!b.matrix && !b.curves && !b.ycmat && !b.cknee && !b.ceq && !b.ygam) return hw;
+  const previewTone = (state.nativeContrastOn && state.nativeContrastTone
+    && state.nativeContrastSourceTone === hw.tone)
+    ? state.nativeContrastTone
+    : hw.tone;
+  if (!b.matrix && !b.curves && !b.ycmat && !b.cknee && !b.ceq && !b.ygam && previewTone === hw.tone) {
+    return hw;
+  }
   return {
     shift: b.matrix ? 0 : hw.shift,
     m2: b.matrix ? NEUTRAL_M : hw.m2,
     m1: b.matrix ? NEUTRAL_M : hw.m1,
-    tone: b.curves ? NEUTRAL_TONE : hw.tone,
+    tone: b.curves ? NEUTRAL_TONE : previewTone,
     ycmat: b.ycmat ? NEUTRAL_YC : hw.ycmat,
     knee: b.cknee ? null : hw.knee,
     ceq: b.ceq ? [new Array(24).fill(512), new Array(24).fill(683), ORG_H] : hw.ceq,
@@ -3908,12 +3919,36 @@ function initUI() {
   });
 
   el("nativeContrast").addEventListener("change", async (ev) => {
-    el("contrastLevel").disabled = !ev.target.checked;
-    if (ev.target.checked) await applyNativeContrast(Number(el("contrastLevel").value));
+    const on = ev.target.checked;
+    state.nativeContrastOn = on;
+    el("contrastLevel").disabled = !on;
+    if (on) {
+      const level = Number(el("contrastLevel").value);
+      state.nativeContrastLevel = level;
+      el("contrastOut").textContent = level > 0 ? `+${level}` : String(level);
+      await applyNativeContrast(level);
+    } else {
+      state.nativeContrastSeq += 1;
+      state.nativeContrastTone = null;
+      state.nativeContrastSourceTone = null;
+      uploadTone();
+      draw();
+      scheduleScopes();
+      el("nativeMeta").textContent = "";
+    }
   });
   el("contrastLevel").addEventListener("input", (ev) => {
-    el("contrastOut").textContent = ev.target.value;
-    if (el("nativeContrast").checked) applyNativeContrast(Number(ev.target.value));
+    const level = Number(ev.target.value);
+    state.nativeContrastLevel = level;
+    el("contrastOut").textContent = level > 0 ? `+${level}` : String(level);
+    if (el("nativeContrast").checked) applyNativeContrast(level);
+  });
+  el("contrastLevel").addEventListener("dblclick", () => {
+    if (el("contrastLevel").disabled) return;
+    el("contrastLevel").value = "0";
+    state.nativeContrastLevel = 0;
+    el("contrastOut").textContent = "0";
+    if (el("nativeContrast").checked) applyNativeContrast(0);
   });
   if (el("nativeSaturation") && el("saturationLevel")) {
     const syncNativeSat = () => {
@@ -3927,7 +3962,7 @@ function initUI() {
       scheduleScopes();
       if (on) {
         const gain = (1 + level * 0.1).toFixed(2);
-        el("nativeMeta").textContent = `机内饱和度预览 ${level > 0 ? "+" : ""}${level}（YCbCr 色度 ${gain}×，不写入 .JFT）`;
+        el("nativeMeta").textContent = `机内饱和度近似预览 ${level > 0 ? "+" : ""}${level}（YCbCr 色度 ${gain}×，不写入 .JFT）`;
       } else {
         el("nativeMeta").textContent = "";
       }
@@ -5222,25 +5257,37 @@ function initScopesControls() {
 }
 
 async function applyNativeContrast(level) {
+  if (!state.hw) return;
+  const seq = ++state.nativeContrastSeq;
+  const srcTone = state.hw.tone;
+  if (level === 0) {
+    state.nativeContrastTone = null;
+    state.nativeContrastSourceTone = srcTone;
+    uploadTone();
+    draw();
+    scheduleScopes();
+    el("nativeMeta").textContent = "机内对比度预览 0（中性，不写入 .JFT）";
+    return;
+  }
   try {
     const res = await api("/api/native/contrast", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ tone: hwForUpload().tone, level: level + 5 }),
     });
+    if (seq !== state.nativeContrastSeq || !state.nativeContrastOn || state.hw.tone !== srcTone) return;
     const info = await res.json();
     const bin = atob(info.tone);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    state.hw.tone = new Uint16Array(bytes.buffer);
+    state.nativeContrastTone = new Uint16Array(bytes.buffer);
+    state.nativeContrastSourceTone = srcTone;
     uploadTone();
     draw();
-    drawCurvePanel();
-    updateComplianceBadge();
-    updateTabDots();
     scheduleScopes();
-    el("nativeMeta").textContent = `原生 Contrast 档位 ${level} 已应用到 RGB 曲线`;
+    el("nativeMeta").textContent = `机内对比度预览 ${level > 0 ? "+" : ""}${level}（fp L 原厂曲线，不写入 .JFT）`;
   } catch (err) {
-    el("nativeMeta").textContent = `Contrast 失败：${err.message}`;
+    if (seq !== state.nativeContrastSeq) return;
+    el("nativeMeta").textContent = `对比度预览失败：${err.message}`;
   }
 }
 
