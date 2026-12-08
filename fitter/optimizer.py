@@ -180,8 +180,8 @@ def fit(cube: cube_io.Cube, *, input_space: str | None = None,
         raise ValueError(f"unknown color_matrix {color_matrix!r}; expected 'standard' or 'off'")
     t0 = time.perf_counter()
     orc = orc or oracle.default()
-    bt = K.linear_base_tone()
     space = input_space or sampler.default_input_space(cube)
+    bt = sampler.cube_base_tone(cube, space, color_matrix=color_matrix)
     set_ = sampler.samples(kind, orc=orc)
     want, code_out, code_in = sampler.measure(cube, set_, space, color_matrix=color_matrix)
 

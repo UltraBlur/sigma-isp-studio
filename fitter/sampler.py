@@ -83,11 +83,20 @@ def samples(kind: str = "chart+dense", orc=None) -> SampleSet:
         parts.append(("grey", grey_ramp(), 4.0))
     if "skin" in kind:
         parts.append(("skin", skin_ramp(), 3.0))
+    # Anchor black point and dark shadow toe (matching upstream jft.py 0.1.7test dark_samples)
+    # so the spline knots never lift pure black [0, 0, 0] into grey shadows.
+    dark_levels = np.array([0.0, 0.001, 0.003, 0.006, 0.01, 0.02, 0.04, 0.07], np.float64)
+    dark_rgb = np.repeat(dark_levels[:, None], 3, axis=1)
+    dark_w = np.array([16.0, 8.0, 6.0, 5.0, 4.0, 4.0, 3.0, 3.0], np.float64)
     if not parts:
         raise ValueError(f"no samples selected for {kind!r}")
+    parts.append(("dark", dark_rgb, dark_w))
     xs = np.concatenate([p[1] for p in parts])
     names = [p[0] for p in parts for _ in range(len(p[1]))]
-    weights = np.concatenate([np.full(len(p[1]), p[2]) for p in parts])
+    weights = np.concatenate([
+        p[2] if isinstance(p[2], np.ndarray) else np.full(len(p[1]), p[2])
+        for p in parts
+    ])
     return SampleSet(xs=xs, names=names, weights=weights)
 
 
@@ -178,3 +187,18 @@ def measure(cube: cube_io.Cube, set_: SampleSet, space: str = CAMERA_LINEAR,
 
 def neutral_tone_axis() -> np.ndarray:
     return K.linear_base_tone()
+
+
+def cube_base_tone(cube: cube_io.Cube, space: str = CAMERA_LINEAR,
+                   color_matrix: str = "off") -> np.ndarray:
+    """The cube's own 3 x 2048 monotone neutral grey curve (matching upstream jft.py).
+
+    Starting from the cube's exact 2048-point neutral response preserves the
+    black point, steep shadow toe (indices 0..256), and highlight roll-off,
+    instead of asking 9 linear knots to bend a straight line into Gamma 2.4.
+    """
+    t = np.arange(K.NTONE, dtype=np.float64) / K.WHITE
+    grey = np.repeat(t[:, None], 3, axis=1)
+    code_in = cube_input(grey, space, color_matrix=color_matrix)
+    out = np.clip(cube.apply(code_in), 0.0, 1.0)
+    return np.maximum.accumulate(out, axis=0).T.copy()
