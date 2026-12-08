@@ -38,6 +38,16 @@ SIGMA fp L 机内并没有真正的 3D LUT 硬件，fpSup / fpLSup 实际是把 
 - **直接手调 ISP**：网页里实时看画面、直方图、波形图和矢量示波器，可以直接改矩阵、曲线、24 色 CEQ 等参数，导出就能上机。
 - **对比原厂色彩模式**：如果你本地有自己解包的 fp L 3.02 固件镜像，可以直接读出 16 种原厂色彩模式（Standard、Teal & Orange、Powder Blue 等），在网页里和自己的 LUT 做划像、并排双屏或 Butterfly 镜像比对，也可以在原厂基础上微调导出。
 
+## 使用前准备（必看）
+
+原厂 SIGMA fp L 固件本身**不支持**加载自定义 LUT，本工具导出的 `.cube` / `.JFT` 文件必须配合 **[kxms/fplsup](https://github.com/kxms/fplsup)** 使用。
+
+在上机之前，请先完成以下前置操作：
+
+1. 确认相机固件为 **SIGMA fp L 3.02**。
+2. 前往 **[kxms/fplsup](https://github.com/kxms/fplsup)** 仓库，按照该仓库的说明完成 SD 卡上的 `fplsup` 部署（本工具只负责电脑端拟合、调色和导出 LUT，不包含也不负责安装机内程序）。
+3. 插卡开机，确认相机里能正常打开 `系统 → fpSup → LUT Manager` 后，再把本工具导出的文件拷进 SD 卡对应目录即可。
+
 ## 准备环境
 
 需要 Python 3.12、Clang，以及同级目录下的只读参考仓库（用来做 C 参考校验和 fp L 表格检查）：

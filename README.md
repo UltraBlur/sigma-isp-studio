@@ -24,6 +24,16 @@ Status: **163 tests, 0 failed, 0 skipped.**
 **Scopes (Histogram, RGB Parade Waveform, Rec.709 Vectorscope)**
 ![Scopes](artifacts/screenshots/scopes.png)
 
+## Prerequisites (Camera Setup)
+
+Stock SIGMA fp L firmware cannot load custom `.cube` / `.JFT` LUTs on its own. Before deploying files exported by this studio to your camera:
+
+1. Ensure your camera is running **SIGMA fp L firmware 3.02**.
+2. Go to **[kxms/fplsup](https://github.com/kxms/fplsup)** and follow its instructions to set up `fplsup` on your SD card (this studio only handles PC-side fitting, grading, and LUT export).
+3. Verify that `System → fpSup → LUT Manager` opens on your camera before copying exported `fpSup/LUT/` and `fpSup/LUTDATA/` files onto the card.
+
+## Quick Start
+
 ```sh
 # 1. install (Python 3.12)
 uv venv --python 3.12 .venv
