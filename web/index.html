@@ -305,12 +305,14 @@
             </div>
           </div>
           <div class="native-row">
-            <label class="check"><input type="checkbox" id="nativeContrast"> Contrast</label>
-            <input type="range" id="contrastLevel" min="-5" max="5" step="1" value="0" disabled>
-            <output id="contrastOut">0</output>
+            <label class="check"><input type="checkbox" id="nativeSaturation"> 饱和度</label>
+            <input type="range" id="saturationLevel" min="-5" max="5" step="1" value="0" disabled title="双击重置为 0（模拟机内 YCbCr 色度增益 0.50×~1.50×）">
+            <output id="saturationOut">0</output>
           </div>
           <div class="native-row">
-            <label class="check"><input type="checkbox" id="nativeTone"> TONE 叠加</label>
+            <label class="check"><input type="checkbox" id="nativeContrast"> 对比度</label>
+            <input type="range" id="contrastLevel" min="-5" max="5" step="1" value="0" disabled>
+            <output id="contrastOut">0</output>
           </div>
           <div class="native-row">
             <label class="check"><input type="checkbox" id="amountToggle" checked> LUT 强度</label>

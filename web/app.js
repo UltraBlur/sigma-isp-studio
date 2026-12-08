@@ -35,6 +35,8 @@ const state = {
   wbTint: 0,
   wbGain: [1, 1, 1],
   amount: 1,
+  nativeSatOn: false,
+  nativeSatLevel: 0,
   view: 2,
   split: 0.5,
   displayMode: "srgb22",   // "srgb22" | "p3_22"
@@ -486,7 +488,10 @@ function applyUniforms(
   gl.uniform1fv(uniforms.uYcmat, [yc[0] / 4096, yc[2] / 4096, yc[1] / 4096,
     yc[3] / 512, yc[4] / 512, yc[5] / 512, yc[6] / 512]);
   gl.uniform1fv(uniforms.uDh, dhFromWords(hw.ceq[2]));
-  gl.uniform1fv(uniforms.uGs, hw.ceq[1].map((v) => v / 683));
+  const nativeSatGain = (!hwOverride && state.nativeSatOn)
+    ? Math.max(0, 1 + state.nativeSatLevel * 0.1)
+    : 1;
+  gl.uniform1fv(uniforms.uGs, hw.ceq[1].map((v) => (v / 683) * nativeSatGain));
   gl.uniform1fv(uniforms.uGl, hw.ceq[0].map((v) => v / 512));
   gl.uniform1fv(uniforms.uYgam, ygamNodes(hw.ygam));
   const k = hw.knee;
@@ -3910,21 +3915,31 @@ function initUI() {
     el("contrastOut").textContent = ev.target.value;
     if (el("nativeContrast").checked) applyNativeContrast(Number(ev.target.value));
   });
-  el("nativeTone").addEventListener("change", async (ev) => {
-    if (!ev.target.checked) return;
-    try {
-      const res = await api("/api/native/tone", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ygam: state.hw.ygam }),
-      });
-      const info = await res.json();
-      state.hw.ygam = info.ygam;
-      syncAll();
-      el("nativeMeta").textContent = "已叠加原生 TONE（stock 曲线为中性时是恒等）";
-    } catch (err) {
-      el("nativeMeta").textContent = `TONE 失败：${err.message}`;
-    }
-  });
+  if (el("nativeSaturation") && el("saturationLevel")) {
+    const syncNativeSat = () => {
+      const on = el("nativeSaturation").checked;
+      const level = Number(el("saturationLevel").value);
+      state.nativeSatOn = on;
+      state.nativeSatLevel = level;
+      el("saturationLevel").disabled = !on;
+      el("saturationOut").textContent = level > 0 ? `+${level}` : String(level);
+      draw();
+      scheduleScopes();
+      if (on) {
+        const gain = (1 + level * 0.1).toFixed(2);
+        el("nativeMeta").textContent = `机内饱和度预览 ${level > 0 ? "+" : ""}${level}（YCbCr 色度 ${gain}×，不写入 .JFT）`;
+      } else {
+        el("nativeMeta").textContent = "";
+      }
+    };
+    el("nativeSaturation").addEventListener("change", syncNativeSat);
+    el("saturationLevel").addEventListener("input", syncNativeSat);
+    el("saturationLevel").addEventListener("dblclick", () => {
+      if (el("saturationLevel").disabled) return;
+      el("saturationLevel").value = "0";
+      syncNativeSat();
+    });
+  }
 
   if (el("fixComplianceBtn")) {
     el("fixComplianceBtn").addEventListener("click", fixComplianceIssues);
