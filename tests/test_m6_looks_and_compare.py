@@ -351,7 +351,8 @@ def test_browser_default_standard_and_four_compare_modes(tmp_path):
     from playwright.sync_api import sync_playwright
 
     has_fw = NC.find_main_image() is not None and NC.find_data_image() is not None
-    assert has_fw, "Expected local fp L 3.02 MAIN/DATA images"
+    if not has_fw:
+        pytest.skip("fp L 3.02 MAIN/DATA firmware images not configured ($FPL_MAIN/$FPL_DATA)")
 
     looks_dir = tmp_path / "looks"
     port = _free_port()
@@ -683,7 +684,8 @@ def test_browser_look_filmstrip_thumbnails_and_crud(tmp_path):
     from playwright.sync_api import sync_playwright
 
     has_fw = NC.find_main_image() is not None and NC.find_data_image() is not None
-    assert has_fw, "Expected local fp L 3.02 MAIN/DATA images"
+    if not has_fw:
+        pytest.skip("fp L 3.02 MAIN/DATA firmware images not configured ($FPL_MAIN/$FPL_DATA)")
 
     looks_dir = tmp_path / "looks"
     port = _free_port()
