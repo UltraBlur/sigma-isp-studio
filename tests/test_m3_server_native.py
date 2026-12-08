@@ -229,7 +229,7 @@ def test_decode_raw_normalizes_by_65535_and_honors_options(monkeypatch):
     assert sample_auto.wb_mode == "auto" and sample_auto.highlight_mode == "blend"
 
     server_decode.decode(b"FAKE_DNG", "shot.dng", wb_mode="none", highlight_mode="rebuild")
-    assert calls[-1]["user_wb"] == (1, 1, 1, 1)
+    assert list(calls[-1]["user_wb"]) == [1.0, 1.0, 1.0, 1.0]
     assert calls[-1]["highlight_mode"] == FakeHighlightMode.ReconstructDefault
 
     with pytest.raises(ValueError):

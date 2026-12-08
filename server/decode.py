@@ -115,6 +115,52 @@ def _decode_npy(data: bytes, filename: str) -> Sample:
                   kind="npy32", note="float32 linear camera RGB array", bit_depth=32)
 
 
+def _r2c_std_matrix() -> np.ndarray:
+    """Linear Rec.709 -> SIGMA cam_std matrix (inverse of C2R = inv(M709) @ CAM_TO_XYZ_STD).
+
+    Row sums are 1.0, so D65 neutral greys are unchanged. Applying this after
+    ``rawpy.ColorSpace.sRGB`` lets any DNG use its own embedded ``ColorMatrix1/2``
+    while still landing in the ``cam_std`` space expected by ``Standard`` fits
+    and stock Color Modes.
+    """
+    from core import colorspace
+    return np.linalg.solve(colorspace.CAM_TO_XYZ_STD, colorspace.CAM_TO_XYZ_OFF).astype(np.float32)
+
+
+def _estimate_thumb_exposure_gain(raw, srgb_lin: np.ndarray) -> float | None:
+    """Estimate linear exposure gain to align rawpy linear sRGB with the DNG's embedded camera preview."""
+    extract = getattr(raw, "extract_thumb", None)
+    if not callable(extract):
+        return None
+    try:
+        from PIL import Image
+        thumb = extract()
+        data = getattr(thumb, "data", None)
+        if not data:
+            return None
+        with Image.open(io.BytesIO(data)) as img:
+            t_rgb = np.asarray(img.convert("RGB"), np.float64) / 255.0
+    except Exception:
+        return None
+    if t_rgb.ndim != 3 or t_rgb.shape[2] < 3 or t_rgb.size == 0:
+        return None
+    t_lin = np.power(np.clip(t_rgb[..., :3], 0.0, 1.0), 2.4)
+    y_th = 0.2126 * t_lin[..., 0] + 0.7152 * t_lin[..., 1] + 0.0722 * t_lin[..., 2]
+    # Stride raw array to keep percentile calculation instant even on 61MP frames
+    step = max(1, max(srgb_lin.shape[0], srgb_lin.shape[1]) // 512)
+    sub = srgb_lin[::step, ::step]
+    y_raw = 0.2126 * sub[..., 0] + 0.7152 * sub[..., 1] + 0.0722 * sub[..., 2]
+    ratios = []
+    for pct in (50, 65, 75, 85):
+        a = float(np.percentile(y_th, pct))
+        b = float(np.percentile(y_raw, pct))
+        if 0.015 < a < 0.92 and b > 1e-4:
+            ratios.append(a / b)
+    if not ratios:
+        return None
+    return float(np.clip(np.median(ratios), 0.5, 4.0))
+
+
 def _decode_raw(
     data: bytes,
     filename: str,
@@ -138,31 +184,72 @@ def _decode_raw(
     wb_kwargs = (
         {"use_camera_wb": True} if wb_mode == "camera"
         else {"use_auto_wb": True} if wb_mode == "auto"
-        else {"user_wb": (1, 1, 1, 1)}
+        else {"user_wb": [1.0, 1.0, 1.0, 1.0]}
     )
+    baseline_ev = _read_dng_baseline_exposure(data)
+    use_srgb_ccm = hasattr(rawpy.ColorSpace, "sRGB")
+    out_cs = rawpy.ColorSpace.sRGB if use_srgb_ccm else rawpy.ColorSpace.raw
+    thumb_gain = None
     with rawpy.imread(io.BytesIO(data)) as raw:
         rgb = raw.postprocess(
             gamma=(1, 1),
             no_auto_bright=True,
             output_bps=16,
-            output_color=rawpy.ColorSpace.raw,
+            output_color=out_cs,
             highlight_mode=hl_map[highlight_mode],
             half_size=False,
             **wb_kwargs,
         )
         white = float(getattr(raw, "white_level", 65535) or 65535)
-    # rawpy with output_bps=16 already scales samples to 0..65535; never divide by raw.white_level
-    arr = np.asarray(rgb, np.float32) / np.float32(65535.0)
+        arr = np.asarray(rgb, np.float32) / np.float32(65535.0)
+        if use_srgb_ccm and wb_mode != "none":
+            thumb_gain = _estimate_thumb_exposure_gain(raw, arr)
+
+    # Exposure alignment: prefer embedded camera preview alignment (matches camera/Resolve
+    # midtones on SIGMA fp L 12/14-bit DNGs), falling back to DNG BaselineExposure tag.
+    if thumb_gain is not None:
+        gain = np.float32(thumb_gain)
+        ev_note = f", thumb-EV={np.log2(thumb_gain):+.2f}EV"
+    elif baseline_ev != 0.0:
+        gain = np.float32(2.0 ** baseline_ev)
+        ev_note = f", BaselineExposure={baseline_ev:+.2f}EV"
+    else:
+        gain = np.float32(1.0)
+        ev_note = ""
+
+    arr = arr * gain
+    if use_srgb_ccm:
+        r2c = _r2c_std_matrix()
+        arr = arr @ r2c.T
+        cs_note = "rawpy ColorSpace.sRGB->cam_std"
+    else:
+        cs_note = "rawpy ColorSpace.raw"
+
     return Sample(
-        rgb=np.clip(arr, 0.0, 4.0),
+        rgb=np.clip(arr, 0.0, 4.0).astype(np.float32),
         source=filename,
         kind="dng",
-        note=(f"rawpy ColorSpace.raw, wb={wb_mode}, hl={highlight_mode}, gamma=(1,1), "
-              f"65535-normalised (raw white_level {white:.0f})"),
+        note=(f"{cs_note}, wb={wb_mode}, hl={highlight_mode}, gamma=(1,1), "
+              f"65535-normalised{ev_note} (raw white_level {white:.0f})"),
         bit_depth=16,
         wb_mode=wb_mode,
         highlight_mode=highlight_mode,
     )
+
+
+def _read_dng_baseline_exposure(data: bytes) -> float:
+    """Read DNG TIFF tag 50730 (BaselineExposure, in EV), returning 0.0 if absent."""
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(data)) as img:
+            tags = getattr(img, "tag_v2", None)
+            if tags and 50730 in tags:
+                val = float(tags[50730])
+                if np.isfinite(val) and -6.0 <= val <= 6.0:
+                    return val
+    except Exception:
+        pass
+    return 0.0
 
 
 def _decode_tiff(data: bytes, filename: str) -> Sample:
