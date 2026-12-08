@@ -1,0 +1,74 @@
+{
+  "format": "sigma-isp-jft-v1",
+  "cube": {
+    "title": "film",
+    "path": "",
+    "sha256": "a123be7a5a0db4f12063657dcd21303a12f18ac0f4d656c078a1e088529ed067",
+    "size1d": 0,
+    "size3d": 17,
+    "shaper": false,
+    "domain_min": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "domain_max": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "input_range_1d": [
+      0.0,
+      1.0
+    ],
+    "input_range_3d": [
+      0.0,
+      1.0
+    ],
+    "metadata": {}
+  },
+  "input_space": "camera-linear",
+  "samples": {
+    "total": 3429,
+    "groups": {
+      "dense": 3357,
+      "chart-ev-1": 24,
+      "chart-ev0": 24,
+      "chart-ev+1": 24
+    }
+  },
+  "stats": {
+    "de00_mean": 0.1676,
+    "de00_p95": 0.4236,
+    "de00_max": 1.0762,
+    "de76_mean": 0.3781,
+    "match": 96
+  },
+  "camera_baseline": {
+    "de00_mean": 0.1909,
+    "de00_p95": 0.4749,
+    "de00_max": 1.217,
+    "de76_mean": 0.3634,
+    "match": 96
+  },
+  "knee": false,
+  "shift": 0,
+  "fp_l_issues": [],
+  "payload_sha256": "bd92df950ff84ade348551ad81952eb1e105700c90f2dc8589d97b2ca19c6e37",
+  "seconds": 3.15,
+  "log": [
+    "samples: 3429 {'dense': 3357, 'chart-ev-1': 24, 'chart-ev0': 24, 'chart-ev+1': 24}",
+    "input space: camera-linear",
+    "stage 1: jf_host_untied -> evals 274320, steps 24",
+    "camera baseline: \u0394E00 mean 0.1909 p95 0.4749 match 96%",
+    "  adam 50: loss 0.04429",
+    "  adam 100: loss 0.04264",
+    "  adam 150: loss 0.04210",
+    "  adam 200: loss 0.04179",
+    "stage 2a: adam 200 steps -> loss 0.04179",
+    "stage 2b: lbfgs -> loss 0.041642",
+    "stage 3: knee=False -> \u0394E00 mean 0.1676",
+    "stage 3: knee=True -> \u0394E00 mean 1.0857",
+    "final: \u0394E00 mean 0.1676 p95 0.4236 match 96%  (better than the camera baseline)"
+  ]
+}

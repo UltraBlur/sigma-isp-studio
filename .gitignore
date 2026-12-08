@@ -1,0 +1,14 @@
+.venv/
+.cache/
+.uvcache/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+*.dylib
+*.so
+*.egg-info/
+dist/
+build/
+.DS_Store
+library/looks/*.json

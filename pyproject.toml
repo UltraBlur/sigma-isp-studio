@@ -1,0 +1,25 @@
+[project]
+name = "sigma-isp-studio"
+version = "0.5.0"
+description = "Bit-exact SIGMA fp / fp L ISP simulation, offline .cube -> .JFT fitting, and a WebGL2 grading studio"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26", "scipy>=1.11", "torch>=2.2", "pytest>=7.4",
+  "fastapi>=0.110", "uvicorn>=0.27", "python-multipart>=0.0.9",
+  "pillow>=10", "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+raw = ["rawpy>=0.19"]        # SIGMA fp L .DNG decoding
+e2e = ["playwright>=1.40"]   # M4 browser parity
+
+[project.scripts]
+sigma-isp = "fitter.cli:main"
+
+[tool.setuptools]
+packages = ["core", "fitter", "server"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore:__array_wrap__ must accept:DeprecationWarning"]
