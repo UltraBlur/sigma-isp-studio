@@ -100,5 +100,9 @@ def test_shader_and_front_end_carry_the_output_configuration():
                   "uOutputEncoding", "getIspOutput", "getTransformFingerprint"):
         assert token in js, token
     html = Path("web/index.html").read_text()
-    for element in ('id="cubeSourceOutput"', 'id="ispOutput"', 'id="fitObjective"'):
+    for element in ('id="cubeSourceOutput"', 'id="ispOutput"'):
         assert element in html, element
+    # round-7 UI simplification: the objective is no longer a page option, it is
+    # fixed to the current v2 method in the request builder
+    assert 'id="fitObjective"' not in html
+    assert 'const FIT_OBJECTIVE = "v2"' in js

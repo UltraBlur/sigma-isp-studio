@@ -1,0 +1,35 @@
+{
+ "note": "one look (film), independent 4096 random RGB test seed 2026; NOT cross-scene",
+ "stages": {
+  "1_baseline_legacy_v1_polish2": {
+   "mean": 0.1934606454164837,
+   "p95": 0.4645614104807434,
+   "max": 0.93405301171881,
+   "chosen": "c-baseline"
+  },
+  "2_sampling_only_balanced_v1_polish2": {
+   "mean": 0.12197083497214142,
+   "p95": 0.29009126302024035,
+   "max": 0.903752349538523,
+   "chosen": "lbfgs-knee-True"
+  },
+  "3_loss_only_legacy_v2_polish2": {
+   "mean": 0.1722542148593074,
+   "p95": 0.3731541778671067,
+   "max": 0.9140717550424164,
+   "chosen": "lbfgs-knee-True"
+  },
+  "4_joint_balanced_v2_polish2": {
+   "mean": 0.13754746107273635,
+   "p95": 0.32921146036876775,
+   "max": 0.8892599502164465,
+   "chosen": "lbfgs-knee-True"
+  },
+  "5_joint_no_polish": {
+   "mean": 0.15434442436415785,
+   "p95": 0.3137211088509299,
+   "max": 1.1113089192715218,
+   "chosen": "adam-best"
+  }
+ }
+}

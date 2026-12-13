@@ -405,3 +405,33 @@ def test_linear_fp_is_never_a_camera_package():
     assert res.status_code == 409, res.text
     detail = json.dumps(res.json(), ensure_ascii=False).lower()
     assert "wide" in detail and "axis" in detail
+
+
+@pytest.mark.parametrize("fit_range", ["unit", "fp"])
+def test_standalone_fp_export_resolves_metadata_before_scoring(fit_range):
+    import base64
+
+    client = _client()
+    raw = (b"# FPSUP_INPUT_COLOR_SPACE rec709\n# FPSUP_INPUT_GAMMA gamma24\n"
+           b"# FPSUP_COLOR_MATRIX off\n# FPSUP_INPUT_RANGE fp\n" + _identity_raw())
+    token = client.post("/api/cube", files={"file": ("id.cube", raw, "text/plain")}).json()["token"]
+    space = "rec709-gamma24"
+    common = dict(cube_token=token, color_matrix="off", source_output=space, isp_output=space)
+    fit = client.post("/api/fit", json=dict(common, input_space=space, adam=100,
+                                            lbfgs=20, input_range=fit_range))
+    assert fit.status_code == 200, fit.text
+    body = dict(common, hw=fit.json()["hw"], chart=True, input_range="fp",
+                input_space="rec709", input_gamma="gamma24", source_color_matrix="off",
+                fit_input_range=fit_range)
+    with _upstream() as (reader, fr):
+        effective = reader.Cube.parse(fr.finish(raw, "gamma24").encode())
+    xs = checker.chart()
+    target = effective.apply(sampler.cube_input(xs, space, "off")).clip(0, 1)
+    for extra in ({}, {"source_input_space": space}):
+        response = client.post("/api/export", json={**body, **extra})
+        assert response.status_code == 200, response.text
+        h = jft_codec.decode(base64.b64decode(response.json()["jft"]))
+        actual = isp_numpy.code_rgb(xs, *K.params_from_payload(h["payload"])).clip(0, 1)
+        de = np.linalg.norm(isp_numpy.lab709(actual) - isp_numpy.lab709(target), axis=1)
+        assert h["stats"] == pytest.approx((de.mean(), np.percentile(de, 95), de.max()), abs=.0051)
+        assert h["chart"] == jft_codec.chart_values(target[24:48], actual[24:48], de.mean())

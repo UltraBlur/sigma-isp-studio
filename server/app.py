@@ -437,7 +437,8 @@ def load_builtin_sample(name: str, wb_mode: str = "camera", highlight_mode: str 
     token = uuid.uuid4().hex
     _samples[token] = sample
     _sample_sources[token] = (data, path.name)
-    return dict(token=token, **sample.summary())
+    return dict(token=token, raw_mode=raw_mode, exposure_mode=exposure_mode,
+                **sample.summary())
 
 
 @app.post("/api/sample")
@@ -476,7 +477,8 @@ async def upload_sample(
     token = uuid.uuid4().hex
     _samples[token] = sample
     _sample_sources[token] = (data, filename)
-    return dict(token=token, **sample.summary())
+    return dict(token=token, raw_mode=raw_mode, exposure_mode=exposure_mode,
+                **sample.summary())
 
 
 @app.post("/api/sample/{token}/redecode")
@@ -491,7 +493,8 @@ def redecode_sample(token: str, request: RedecodeRequest):
     except Exception as exc:
         raise HTTPException(400, f"cannot redecode {filename}: {exc}") from None
     _samples[token] = sample
-    return dict(token=token, **sample.summary())
+    return dict(token=token, raw_mode=request.raw_mode,
+                exposure_mode=request.exposure_mode, **sample.summary())
 
 
 @app.get("/api/sample/{token}/float32")
@@ -743,6 +746,10 @@ def _evaluate_hw(cube, hw: dict, *, include_chart: bool, input_space: str | None
     else:
         source = evaluation.EvaluationSource.from_cube(cube)
         space = input_space or sampler.default_input_space(cube)
+        # Resolve metadata before applying fp latitude. Fits already supply their evaluation copy.
+        if eval_cube is None:
+            eval_cube, _ = cube_io.effective_input_cube(
+                cube, input_range=input_range, gamma_key=upstream.fp_gamma_key(space))
         matrix = color_matrix or sampler.default_color_matrix(cube)
         if source_output is None:
             source_output = sampler.default_source_output(cube)[0]
@@ -782,17 +789,12 @@ def export(request: ExportRequest):
     if issues:
         raise HTTPException(422, {"error": "hardware table is not fp L legal", "issues": issues})
     cube = _require("cube", _cubes, request.cube_token) if request.cube_token else None
-    eval_cube = None
-    if cube is not None and request.source_input_space:
-        eval_cube, _eff = cube_io.effective_input_cube(
-            cube, input_range=request.input_range,
-            gamma_key=upstream.fp_gamma_key(request.source_input_space))
     ev = _evaluate_hw(cube, hw, include_chart=request.chart,
                       input_space=request.source_input_space,
                       color_matrix=request.source_color_matrix,
                       source_output=request.source_output,
                       isp_output=request.isp_output,
-                      input_range=request.input_range, eval_cube=eval_cube)
+                      input_range=request.input_range)
     if ev.target_status != "evaluated":
         _scoring_gate(ev, request.require_score, request.cube_name)
         preset = _hardware_preset(

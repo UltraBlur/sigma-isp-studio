@@ -350,3 +350,160 @@ Artifacts: `artifacts/m1_parity.json`, `artifacts/m2_benchmark.json`,
 (Look Filmstrip + Side-by-Side Standard vs Teal & Orange compare + fit-saved custom look at 1440×900),
 `artifacts/studio-stress-butterfly.png`
 (Master Stress Chart 960×640 + 2W×H Butterfly Standard vs Teal & Orange compare + Look Filmstrip + CEQ wheel + Broadcast Scopes at 1440×900).
+
+## HANDOFF_ISP_ACCURACY M7–M10 ✅ (2026-12-12/13)
+
+Full detail: `artifacts/HANDOFF_ISP_ACCURACY_REPORT.md`. Baseline before work:
+147 passed / 2 skipped / 5 deselected; after: **208 passed / 2 skipped /
+5 deselected** (non-browser subset) with 7 new test modules/tests.
+
+### M7 — unified export, chart and evaluation
+
+| Item | Change | Verification |
+|---|---|---|
+| Native chart | `core/checker.py` reads the pinned `checker_q20.bin` (SHA-256 `18f666aa…283b`), 72 camera-RGB samples + 168 grey rows, explicit error on missing/changed file | `test_m7_evaluation.py::test_native_checker_*` |
+| Evaluation service | `fitter/evaluation.py`: source/payload hashes, transform, 72-point ΔE76 protocol (camera p95 rule, half-up match), ΔE00 validation (p95/p99/max + groups), optional JFC1 24:48 | `test_m7_evaluation.py` (6 tests) |
+| Server export | Removed `_chart_from_hw`/`_stats_from_hw` self-compare; `/api/fit`, `/api/export`, `/api/export-sd`, batch Looks share one evaluation; standalone JFT identity follows FPSUP metadata | `test_m7_export_paths.py` (5 tests), updated `test_m3_server_native.py` |
+| No-target | 409 `no_reference_lut` for scored exports; explicit `require_score=false` unscored path (no JFC1, `scoring=unscored` in receipt/manifest/README) | `test_web_export_refuses_an_unscored_export_and_labels_the_opt_in` |
+| Training labels | `Stats.kind="train"`; CLI header writes protocol ΔE76, `fit.json` keeps validation ΔE00; diagnostics separate protocol/validation/train | `test_cli_fit_header_uses_the_protocol_not_the_training_stats` |
+| Web | shared export request builder + `cube_token`; evaluation display; stale-number invalidation; association cleared on JFT/stock/Look load | JS syntax + browser suite (see M10 note) |
+
+### M8 — colour, calibration, display
+
+| Item | Change | Verification |
+|---|---|---|
+| ACES | `ACES (AP0)` label; `acescct` → AP1/D60 via local matrix + upstream Bradford adaptation; official AP0→AP1 matrix matched to 4.8e-11; camera enum rejection instead of Rec.709 substitution | `test_m8_color_and_calibration.py` (ACES 5 tests) |
+| Calibration | `linear709_to_lab` (0.18 → L* 49.496; 0.18 vs 0.20 → 2.338 ΔE00); linear-domain patch means; explicit `reference_encoding` + `raster_curve` | M8 calibration tests, updated `test_m5_calibrate.py` |
+| Viewer | requested/effective display mode with full fallback; thumbnails converted to sRGB; float eyedropper with 8-bit fallback note; direct-.cube compare shares sample size and invalidates | `test_viewer_display_fallback_and_float_eyedropper` (browser) |
+| RAW | `raw_mode` / `exposure_mode` are explicit and logged; default compat path unchanged | `test_raw_native_and_color_managed_are_distinct_paths` |
+
+### M9 — sampling, objective, optimiser
+
+| Item | Change | Verification |
+|---|---|---|
+| Baseline | A/B/C re-measured with fixed seeds and the real DNG; B/C reproduce the hand-off within ~1 %, film A differs (0.2129 vs 0.1953) because the M9.3 weighted candidate selection is applied | `artifacts/accuracy/baseline_abc.json`, report table |
+| Sampling | `SamplingConfig`/`build()` balanced & adaptive, 8–9 groups with budgets, Sobol exposure/highlight/grey/skin/gamut/real generators, audit, validation set | `test_m9_sampling_objective.py` (9 tests) |
+| Objective | v2 weighted base + CVaR tail + neutral/skin, `1/3437` regularisation scale | NumPy/Torch agreement test |
+| Optimiser | Adam same-point loss, `yr+yb` broadcast fix, weighted polish/candidates, candidate pool incl. unpolished C baseline & Adam best, NaN-gradient/LBFGS guards | `test_m9_optimizer.py` (7 tests) |
+| Gate | `fitter/acceptance.py` mean/p95/tail/max thresholds; all-fail → old baseline | `test_m9_acceptance.py` (5 tests) |
+
+### M10 — architecture and regression
+
+| Item | Change |
+|---|---|
+| Duplicate tests | The three identical `test_browser_master_stress_chart_and_2w_dual_compare` bodies (two shadowed) collapsed to one |
+| Caches | `BudgetedLRU` for samples/sources/cubes/cube_bytes/fits/builtin with LRU, pinning during fits, structured 410, `/api/cache/status` |
+| Concurrency | decode in `run_in_threadpool`, duplicate identical fit → 409, client `fitSeq` guard |
+| Spaces | `GET /api/spaces` exposes the Python colour-space table; `tests/test_m10_spaces.py` parses `web/app.js` and fails if the JS maps drift |
+| Docs | README (EN/ZH) accuracy + profile/bench sections; this record; consolidated report |
+
+Full run (`pytest -o addopts= -q -rs`): **208 passed, 5 skipped, 2 failed,
+10 errors** — every failure/error is the environment's `WebGL2 is not
+available` at `initGL`; the 5 skips are missing fp L firmware images.
+
+Known unresolved: balanced/adaptive regress the extreme hue-twist look (gate
+rejects them, legacy stays default); no camera or multi-scene validation; the
+browser suite needs a WebGL2-capable Chromium (this sandbox's headless shell
+1255 returns no WebGL2, so 10 browser cases error at `initGL` and 2 fail). Pre-M7 self-compare export scores are marked **unverified** and
+cannot be recomputed without their source LUTs.
+
+## HANDOFF_ISP_ACCURACY v2 — M6.5 + ACCEPTANCE_ISP_V2 remediation ✅ (2026-12-13)
+
+Full detail: `artifacts/ACCEPTANCE_ISP_V2_REPORT.md`; 2.2 accuracy data in
+`artifacts/accuracy-gamma22/`; web/bench proof in
+`web_bench_consistency.json`.
+
+| Item | Change | Verification |
+|---|---|---|
+| M6.5 outputs | `srgb-g22` default (sRGB primaries/D65/pure 2.2), `rec709-gamma24` and piecewise `srgb` explicit; `render_target` single conversion; output-aware NumPy/Torch Lab; C hot start still 2.4-compatible and re-scored under 2.2 | `test_m65_output.py`, `test_m65_render_target.py`, `test_m65_evaluation.py`, `test_m65_optimizer.py` |
+| Output plumbing | `source_output`/`isp_output` on FitRequest/ExportRequest/CubePreviewRequest, CLI flags, config receipt, diagnostics, SD manifest, Web selectors, shader uniform and P3/2.2 math; exported companion `.cube` baked into the target encoding | `test_m65_output.py`, `test_v2_server_outputs.py`, `test_v2_cube_bake.py` |
+| B1 scoring | result cards / Look tags / saved Looks use protocol Match only; legacy saved scores show “未验证”; stale cards cleared on edit/source/transform | JS + browser suite (env-blocked) |
+| B2 CLI | `export-sd` re-scores against the shipped cube; black→white regression now 81.39/99.73/107.05; hash re-export rebinds and warns; no-cube scored export refused | `test_v2_cli_export.py` |
+| B3 no-source | explicit path writes `*.hw.json` hardware presets only; saved Looks retain source privately and batch export re-scores them | `test_v2_looks.py` |
+| C config | one `fitter/config.py` resolver for Web/CLI/server/bench; web request isp_output honoured; `config_sha256` in receipts | `test_v2_web_bench.py`, `artifacts/accuracy-gamma22/web_bench_consistency.json` |
+| C loss | v2 objective used by polish and candidate selection; NumPy/Torch rank real candidates identically | `test_m65_optimizer.py` |
+| C gate | actual fit runs a full legacy baseline fit, independent selection set (no training row), per-check gate and legacy fallback; thresholds mean/P95 0.02/5%, tails 0.05/10% | `test_v2_gate.py`, `test_v2_validation.py`, `test_m9_acceptance.py` |
+| D | fingerprint includes source/transform/output; fitSeq invalidated on changes; decimate before float64 (peak-RSS test) | `test_v2_memory.py` + Playwright stale-fit test |
+| E | SD browser test self-contained with sourced/unscored cases; amount=0 covers 2.2 and 2.4 | `tests/test_m4_webgl_e2e.py` |
+
+Tests: non-browser **257 passed / 2 skipped / 5 deselected**; full run
+**257 passed / 5 skipped / 2 failed / 11 errors**, all browser cases failing at
+`initGL` because this sandbox's Chromium has no WebGL2. `git diff --check` clean.
+
+## ACCEPTANCE_ISP_V2_ROUND2 remediation ✅ (2026-12-13)
+
+Full detail: `artifacts/ACCEPTANCE_ISP_V2_ROUND2_REPORT.md`. P0/P1 issues fixed
+after failing tests; existing Gamma 2.2 / C-compatibility / fallback behaviour
+kept.
+
+| Item | Change | Verification |
+|---|---|---|
+| R1 Studio reads own 2.2 tags | output tags decoded by the Studio (info), unknown still error; camera package only when `rec709-gamma24` + binding-equivalent, otherwise `studio/` package; explicit camera refusal 409 with studio alternative; upstream `library.author_settings` contract tested | `test_v2r2_cube_roundtrip.py`, `test_v2r2_delivery.py`, updated m3 |
+| R2 bake | resample whole pipeline over the real input range; preserve DOMAIN/INPUT_RANGE, 1D + combined shaper, asymmetric domain; declared 8e-4 budget with grid refinement or refusal | `test_v2r2_cube_roundtrip.py` |
+| R3 delivered score | score the final shipped cube; header 30.58/36.60/41.38 for the acceptance case; original and delivered scores + `binding_equivalent` in manifest; independent JFC1 recompute | `test_v2r2_delivery.py` |
+| R4 source defaults | API/CLI fit use declared output when omitted; explicit override wins | `test_v2r2_source_default.py` |
+| R5 refresh | encoding switch cancels stale direct-cube/fit, clears cards/meta, refreshes A, updates labels; “原生色卡 ΔE00” separate from selection/test | Playwright `test_output_switch_refreshes_direct_cube_and_invalidates_scores` |
+| E | viewer browser expectations split into default 2.2 + explicit 2.4 with independent formulas; SD test self-contained | `test_m6_looks_and_compare.py`, `test_m4_webgl_e2e.py` |
+
+Non-browser: **274 passed / 2 skipped / 5 deselected**. Full: **274 passed /
+5 skipped / 2 failed / 12 errors**, all browser cases at Chromium startup /
+no WebGL2.
+
+Delivery note: 2.2 output is no longer packaged as a camera auto-rebuild
+package; `studio/` packages carry the scored JFT and Studio cube. The camera
+contract (Rec.709 / Gamma 2.4 output) is documented and enforced rather than
+bypassed.
+
+## ACCEPTANCE_ISP_V2_ROUND3 remediation ✅ (2026-12-13)
+
+Full detail: `artifacts/ACCEPTANCE_ISP_V2_ROUND3_REPORT.md`. Test-first: the
+two new files contain the failing cases that drove each fix.
+
+| Item | Change | Verification |
+|---|---|---|
+| P0-1 double conversion | `shipped_output_encoding()` resolves the output of the final bytes (bake tag → declared → unchanged-fit declaration → conflict) before scoring; manifest `transform` = requested, new `delivered_transform` records the shipped output and any conflict; header/JFC1/`binding_equivalent` all come from the delivered evaluation | `test_v2r3_delivery.py` (Web, batch, all 48 JFC1 words), `test_v2r3_domain_cli.py` (CLI both directions) |
+| P0-2 camera gate | `camera_compat()` parses the exact bytes with upstream `cube.py` + `library.author_settings`, checks 16 MiB / 65³ / delivered output / binding equivalence; explicit camera → 409 with the upstream reason, auto → `studio/` with `camera_refusal`; oversized or un-bakeable requests → 422, never 500 | `test_v2r3_delivery.py` (2.2 relabel, 68³ refinement, 16 MiB, piecewise-sRGB 129³) |
+| P0-3 asymmetric DOMAIN | `Cube.range_1d/3d` are `(2,3)` per-channel arrays used by `_interp1d`, `_interp3d` and the bake (grid, probes, clipping); `DOMAIN_*`/`INPUT_RANGE` mixing and combined-shaper DOMAIN are rejected at import; serialisation uses the form upstream accepts | `test_v2r3_domain_cli.py` (upstream `(0.5, 0.25, 0.125)`, text round-trip, bake) |
+| P1-1/P1-2 CLI | `fitter/exporting.build_package()` is the one builder for Web, `fit --export-sd` and `export-sd`; the `--hash-name` branch no longer references undefined locals; the fit passes its resolved input space/matrix instead of the source-file defaults; `export-sd` gained `--source-input-space/--source-color-matrix` | `test_v2r3_domain_cli.py` (hash-name runs, camera package exit 0, three-way header/cube agreement) |
+| P1-3 Web | `exportSd` reads `X-Package`; the preview branches on the selected fit output; batch reads `X-Export-Camera/Studio/Presets`; manifest `packages`; batch README labels each look and no longer promises `fpSup/` | `test_v2r3_domain_cli.py` (app.js contract), `test_v2r3_delivery.py` (mixed batch counts/README) |
+
+Non-browser: **299 passed / 2 skipped / 5 deselected** (round 3 adds 25).
+`web_bench_consistency.json` regenerated (`same_config`/`same_payload` true).
+Delivery note unchanged: a 2.2 target ships as a `studio/` package; camera
+packages are only produced for an upstream-validated Rec.709 / Gamma 2.4
+definition.
+
+## ACCEPTANCE_ISP_V2_ROUND5 remediation ✅ (2026-12-13)
+
+Full detail: `artifacts/ACCEPTANCE_ISP_V2_ROUND5_REPORT.md`. The fp input range
+is now part of the effective input transform everywhere; test-first in
+`tests/test_v2r5_fp_range.py` (14 cases).
+
+| Item | Change | Verification |
+|---|---|---|
+| P0 fp range | `cube_io.fp_policy` asks the upstream `fp_range.head_word/fp` about the shipped bytes; `effective_input_cube` builds the evaluation copy (Gamma 2.4 fp 3D range `0.02704802..3.17480210`, Linear 4096-point shaper). Raw and evaluation copies stay separate; own-range/1D-stage files are read as written | `test_v2r5_fp_range.py` (upstream `finish` comparison, 0.5 grey 0.15025061) |
+| Fit / preview | `FitConfig`/`FitRequest.input_range`, `optimizer.fit(eval_cube=…)`, `/api/fit` returns `input_range`+`effective_input`, `/api/cube/preview.input_range` | fit-with-fp test, CLI fit, preview path |
+| Score / package | `score_delivery(fit_input_range=…)` scores the camera reading and never calls an fp mismatch equivalent; `camera_compat` names it; `_fp` cache name comes from the upstream verdict on the shipped bytes | unit 0.05/99 % camera vs fp 46.58689/0 % studio; explicit camera 409 |
+| CLI / batch / Web | `fit --input-range`, `export-sd --fit-input-range`; `fit --export-sd` passes its own range; batch looks read `source_config.fit_input_range`; Web sends the range to fit/preview/export, stores it in saved looks, and invalidates fits/scores on change | CLI tests, mixed batch, app.js contract test |
+
+Acceptance repro: unit delivery 0.05/0.12/0.14 (99 %, camera); same hw delivered
+as fp 46.59/68.36/73.39 (0 %, `studio/`, `camera_refusal`); a fit performed with
+`input_range=fp` then delivers a camera-valid `_fp.JFT` whose header equals its
+own protocol score. Linear + fp uses the upstream shaper but is never a camera package
+(wide 8x axis rejected by the fp L importer); non-unit DOMAIN and 1D+3D files
+are byte-identical for unit/fp.
+
+Non-browser: **313 passed / 2 skipped / 5 deselected** (round 3: 299).
+`web_bench_consistency.json` regenerated with `input_range: unit` in the resolved
+config. Delivery policy unchanged: a 2.2 target is a `studio/` package.
+
+## UI simplification ✅ (2026-12-13)
+
+The page now exposes one fitting method and folds the hardware tools away
+without deleting them. Static contract: `tests/test_v2r7_ui_simplified.py`.
+
+| Item | Change | Verification |
+|---|---|---|
+| One fit method | removed the 采样模式 / 随机种子 / 目标函数 selectors; every page fit sends `profile=balanced`, `objective_version=v2`, `seed=302` (the CLI still reproduces `--profile legacy --objective v1`) | page request captured in Chrome: `{profile:"balanced", seed:302, objective_version:"v2"}`, result card shows “balanced 采样” |
+| Advanced fold | header `高级 ▾` toggles `body.advanced-on`; the Matrix/Curves/YCMAT/CKNEE/CEQ/YGAM panel, the stock Color-Mode library and the RAW decoder switches are hidden by default, the stage widens 636→992 px; preference kept in `localStorage` | Chrome: panels 隐藏/显示、stage 宽度、Tab 切换与曲线画布均正常，0 page error |
+| Compatibility | every advanced element stays in the DOM, so exports, looks and hardware editing are untouched; `test_m65_output` updated for the removed objective selector | non-browser: **320 passed / 2 skipped / 5 deselected** |

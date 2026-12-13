@@ -1,0 +1,73 @@
+{
+  "look": "hue-twist",
+  "requested_profile": "balanced",
+  "profile_final": "legacy",
+  "chosen": "legacy-fallback",
+  "gate": {
+    "ok": false,
+    "mean_ok": false,
+    "max_ok": true,
+    "checks": [
+      {
+        "metric": "mean",
+        "old": 1.4689379371209048,
+        "new": 1.6467883413825308,
+        "delta": 0.17785040426162602,
+        "allowed": 0.07344689685604525,
+        "passed": false
+      },
+      {
+        "metric": "p95",
+        "old": 5.0234842354028615,
+        "new": 4.657358862116619,
+        "delta": -0.3661253732862422,
+        "allowed": 0.2511742117701431,
+        "passed": true
+      },
+      {
+        "metric": "over_white_p95",
+        "old": 8.726827859693408,
+        "new": 7.165964198126184,
+        "delta": -1.5608636615672244,
+        "allowed": 0.8726827859693409,
+        "passed": true
+      },
+      {
+        "metric": "grey_p95",
+        "old": 2.3819132684168145,
+        "new": 2.74373707170571,
+        "delta": 0.36182380328889563,
+        "allowed": 0.23819132684168146,
+        "passed": false
+      },
+      {
+        "metric": "max",
+        "old": 29.740095057908416,
+        "new": 21.705753637792995,
+        "delta": -8.034341420115421,
+        "allowed": 5.948019011581684,
+        "passed": true
+      }
+    ],
+    "gate": {
+      "mean_abs": 0.02,
+      "mean_rel": 0.05,
+      "tail_abs": 0.05,
+      "tail_rel": 0.1,
+      "max_abs": 0.5,
+      "max_rel": 0.2
+    },
+    "note": "single-image engineering gate, not cross-scene or camera validation"
+  },
+  "candidate_vs_baseline": {
+    "candidate_mean": 1.6467883413825308,
+    "baseline_mean": 1.4689379371209048,
+    "allowed_increment": 0.02,
+    "relative_allowance": 0.07344689685604525
+  },
+  "selected_payload_equals_legacy": true,
+  "selected_payload_sha256": "d313730ddd5c1f94a8a6347b159a7909db8dd15ebd96de09420055767ea68d90",
+  "legacy_payload_sha256": "d313730ddd5c1f94a8a6347b159a7909db8dd15ebd96de09420055767ea68d90",
+  "selection_scores_identical": true,
+  "reason": "candidate failed the selection gate; legacy baseline returned"
+}

@@ -1866,3 +1866,19 @@ input[type="range"].range-tint::-moz-range-track {
   display: flex;
   align-items: center;
 }
+
+/* ------------------------------------------------------------------ advanced fold */
+/* The hardware pipeline and the decoder/compat switches are hidden until the
+   header's 高级 toggle is on; the stage takes the freed width. */
+body:not(.advanced-on) #panels { display: none; }
+body:not(.advanced-on) main { grid-template-columns: 288px 1fr; }
+body:not(.advanced-on) .advanced-only { display: none !important; }
+.fit-method-line {
+  margin: .15rem 0 .35rem;
+  padding: .34rem .5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  line-height: 1.45;
+}
+.fit-method-line b { color: var(--text); }

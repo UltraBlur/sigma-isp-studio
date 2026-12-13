@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SIGMA ISP Studio</title>
-<link rel="stylesheet" href="style.css?v=20261208">
+<link rel="stylesheet" href="style.css?v=20261213c">
 </head>
 <body>
 <header>
@@ -35,6 +35,7 @@
       <span class="viewer-target-label" id="viewerTargetLabel">目标 Gamma 2.2</span>
     </div>
     <button type="button" id="toggleLookStripBtn" class="scopes-header-btn active" aria-expanded="true" title="折叠或展开顶部 Look 实时画廊">风格画廊 ▾</button>
+    <button type="button" id="toggleAdvancedBtn" class="scopes-header-btn" aria-expanded="false" title="显示或隐藏硬件管线（Matrix / Curves / YCMAT / CKNEE / CEQ / YGAM）、原厂预设库与 RAW 解码选项">高级 ▾</button>
     <button type="button" id="toggleScopesBtn" class="scopes-header-btn active" aria-expanded="true" title="折叠或展开底部示波器">示波器 ▾</button>
   </div>
   <div class="status" id="status">初始化…</div>
@@ -127,7 +128,7 @@
             </div>
             <output id="wbTintOut">0</output>
           </div>
-          <div id="rawDecodeGroup" class="raw-decode" hidden>
+          <div id="rawDecodeGroup" class="raw-decode advanced-only" hidden>
             <div class="field">
               <label for="rawWbMode">RAW 解码 WB</label>
               <select id="rawWbMode" disabled>
@@ -198,7 +199,7 @@
         </div>
         <p class="meta" id="importSubMeta" hidden></p>
 
-        <div class="sub-card" id="stockModesCard">
+        <div class="sub-card advanced-only" id="stockModesCard">
           <div class="card-head">
             <div class="card-head-left">
               <h3>fp L 3.02 原厂 Color Mode 预设库</h3>
@@ -300,37 +301,9 @@
 
         <div id="diag"></div>
 
-        <div class="field-row">
-          <div class="field">
-            <div class="field-head">
-              <label for="fitProfile">采样模式</label>
-              <span class="help-tip" tabindex="0" data-tip="legacy：旧 chart+dense 训练集（可复现基线）。balanced：多分布通用训练（曝光/高光/灰轴/色卡/肤色/色域边界），不需要当前照片。adaptive：balanced + 当前选中照片的真实分布；需先载入一张样图。">?</span>
-            </div>
-            <select id="fitProfile">
-              <option value="legacy" selected>legacy（旧基线）</option>
-              <option value="balanced">balanced（多分布）</option>
-              <option value="adaptive">adaptive（当前样图）</option>
-            </select>
-          </div>
-          <div class="field">
-            <div class="field-head">
-              <label for="fitSeed">随机种子</label>
-              <span class="help-tip" tabindex="0" data-tip="固定种子使 Sobol/分层采样可复现；留空使用默认 302。">?</span>
-            </div>
-            <input type="number" id="fitSeed" class="text-input" value="302" min="0" step="1">
-          </div>
-          <div class="field">
-            <div class="field-head">
-              <label for="fitObjective">目标函数</label>
-              <span class="help-tip" tabindex="0" data-tip="auto：legacy 用 v1，balanced/adaptive 用 v2。v2 为加权 base + CVaR 尾部 + 灰轴/肤色项，与 bench_accuracy 使用同一配置解析。">?</span>
-            </div>
-            <select id="fitObjective">
-              <option value="auto" selected>auto（随模式）</option>
-              <option value="v1">v1（历史加权 ΔE00）</option>
-              <option value="v2">v2（base+CVaR+灰轴+肤色）</option>
-            </select>
-          </div>
-        </div>
+        <p class="meta fit-method-line" title="固定使用当前版本的方法：balanced 多分布训练集 + v2 目标函数（加权 base + CVaR 尾部 + 灰轴/肤色项），seed 302 可复现。旧的 legacy 基线/v1 仍可在 CLI 用 --profile legacy --objective v1 复现。">
+          拟合方法 <b>balanced + v2</b> · 多分布训练 + CVaR 尾部 + 灰轴/肤色
+        </p>
 
         <button type="button" id="fitBtn" class="btn-primary btn-block" disabled>
           <span class="btn-spinner" aria-hidden="true"></span>
@@ -653,6 +626,6 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script type="module" src="app.js?v=20261208"></script>
+<script type="module" src="app.js?v=20261213c"></script>
 </body>
 </html>

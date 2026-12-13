@@ -71,6 +71,7 @@ const state = {
   waveMode: "parade",      // "parade" | "rgb" | "luma"
   vecZoom: 1,              // 1 | 2
   scopesCollapsed: false,
+  advanced: false,         // hardware pipeline + raw decoder switches visible
   scopesHeight: 216,
   zoomMode: "fit",         // "fit" | "1" | "2"
   panX: 0,
@@ -3353,7 +3354,8 @@ function syncPreControlsUI() {
   el("wbTintOut").textContent = String(state.wbTint);
 }
 
-function setRawDecodeVisible(isDng, wbMode = "camera", highlightMode = "clip") {
+function setRawDecodeVisible(isDng, wbMode = "camera", highlightMode = "clip",
+                             decodeMode = "auto", exposureMode = "auto") {
   state.rawWbMode = wbMode;
   state.rawHighlightMode = highlightMode;
   state.rawDecodeMode = decodeMode || "auto";
@@ -3366,6 +3368,17 @@ function setRawDecodeVisible(isDng, wbMode = "camera", highlightMode = "clip") {
   hlSel.disabled = !isDng;
   wbSel.value = wbMode;
   hlSel.value = highlightMode;
+  // the decode path / exposure strategy selects follow the decoded sample too
+  const dmSel = el("rawDecodeMode");
+  if (dmSel) {
+    dmSel.disabled = !isDng;
+    dmSel.value = state.rawDecodeMode;
+  }
+  const emSel = el("rawExposureMode");
+  if (emSel) {
+    emSel.disabled = !isDng;
+    emSel.value = state.rawExposureMode;
+  }
 }
 
 function resetPreControls() {
@@ -3754,15 +3767,15 @@ function setFitBtnLoading(loading) {
   if (label) label.textContent = loading ? "拟合中…" : "高精度拟合 → .JFT";
 }
 
+// One fitting method for the UI: the current balanced sampler + v2 objective.
+// The legacy profile/v1 objective stay available from the CLI for reproducing
+// old receipts, not as a page option.
+const FIT_PROFILE = "balanced";
+const FIT_OBJECTIVE = "v2";
+const FIT_SEED = 302;
+
 async function runFit() {
   if (!state.cubeToken) return;
-  const profileSel = el("fitProfile");
-  const profile = profileSel ? profileSel.value : "legacy";
-  if (profile === "adaptive" && !state.sampleToken) {
-    showToast("adaptive 需要先载入一张样图（当前没有可用的真实图片）", "warning", 3600);
-    setStatus("adaptive 缺少已选样图", "error");
-    return;
-  }
   const seq = ++state.fitSeq;
   el("fitBtn").disabled = true;
   setFitBtnLoading(true);
@@ -3776,16 +3789,13 @@ async function runFit() {
         cube_token: state.cubeToken,
         input_space: inputSpace,
         color_matrix: colorMatrix,
-        profile: el("fitProfile") ? el("fitProfile").value : "legacy",
-        seed: el("fitSeed") && el("fitSeed").value !== ""
-          ? Number(el("fitSeed").value) : null,
-        objective_version: el("fitObjective") && el("fitObjective").value !== "auto"
-          ? el("fitObjective").value : null,
+        profile: FIT_PROFILE,
+        seed: FIT_SEED,
+        objective_version: FIT_OBJECTIVE,
         source_output: selectedSourceOutput(),
         isp_output: selectedIspOutput(),
         input_range: selectedFitInputRange(),
-        sample_tokens: (el("fitProfile") && el("fitProfile").value === "adaptive"
-          && state.sampleToken) ? [state.sampleToken] : [],
+        sample_tokens: [],
         adam: 150,
         lbfgs: 40,
       }),
@@ -4144,6 +4154,7 @@ function initUI() {
 
   initStageControls();
   initScopesControls();
+  initAdvancedControls();
 
   const handleSampleFile = (file) =>
     loadServerSample(file).catch((err) => {
@@ -5835,6 +5846,33 @@ function setScopesCollapsed(collapsed) {
     syncSplitHandlePosition();
     if (!state.scopesCollapsed) drawScopes();
   });
+}
+
+function setAdvancedVisible(on) {
+  state.advanced = Boolean(on);
+  document.body.classList.toggle("advanced-on", state.advanced);
+  const btn = el("toggleAdvancedBtn");
+  if (btn) {
+    btn.classList.toggle("active", state.advanced);
+    btn.setAttribute("aria-expanded", String(state.advanced));
+    btn.textContent = state.advanced ? "高级 ▴" : "高级 ▾";
+  }
+  try {
+    localStorage.setItem("sigma.advanced", state.advanced ? "1" : "0");
+  } catch (_) { /* private mode */ }
+  // the stage gained/lost the right panel: re-measure the dependent canvases
+  resizeScopeCanvases();
+  syncSplitHandlePosition();
+  draw();
+}
+
+function initAdvancedControls() {
+  let saved = null;
+  try { saved = localStorage.getItem("sigma.advanced"); } catch (_) { saved = null; }
+  setAdvancedVisible(saved === "1");
+  if (el("toggleAdvancedBtn")) {
+    el("toggleAdvancedBtn").addEventListener("click", () => setAdvancedVisible(!state.advanced));
+  }
 }
 
 function initScopesControls() {
