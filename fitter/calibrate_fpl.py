@@ -115,13 +115,23 @@ def apply_matrix(matrix, rgb) -> np.ndarray:
 
 
 def _stats(fit_linear: np.ndarray, target_linear: np.ndarray) -> dict:
-    got = deltae.delta_e2000(isp_numpy.lab709(fit_linear), isp_numpy.lab709(target_linear))
+    """ΔE00 between two **linear** Rec.709/D65 colours.
+
+    The inputs are linear light, so they go through ``linear709_to_lab``; using
+    ``lab709`` (which expects Gamma 2.4 codes) was the calibration bug: 0.18
+    linear read as L* 13.42 instead of 49.50.
+    """
+    got = deltae.delta_e2000(isp_numpy.linear709_to_lab(fit_linear),
+                             isp_numpy.linear709_to_lab(target_linear))
     return dict(de00_mean=float(got.mean()), de00_p95=float(np.percentile(got, 95)),
                 de00_max=float(got.max()), patches=[round(float(v), 4) for v in got])
 
 
 def evaluate(matrix, camera: np.ndarray, target: np.ndarray) -> dict:
-    """ΔE00 before (no correction) and after the matrix, plus the residual table."""
+    """ΔE00 before (no correction) and after the matrix, plus the residual table.
+
+    ``camera`` and ``target`` are linear light.
+    """
     before = _stats(np.clip(camera, 0, 1), target)
     after = _stats(np.clip(apply_matrix(matrix, camera), 0, 1), target)
     return dict(before=before, after=after,
@@ -129,23 +139,42 @@ def evaluate(matrix, camera: np.ndarray, target: np.ndarray) -> dict:
 
 
 # ------------------------------------------------------------------ the unit
-def calibrate(camera_image: np.ndarray, reference_codes: np.ndarray, *,
+REFERENCE_ENCODINGS = ("srgb", "gamma24", "linear")
+
+
+def calibrate(camera_image: np.ndarray, reference, *,
+              reference_encoding: str = "srgb",
               boxes=None, roi=None, preserve_white: bool = True) -> dict:
-    """Camera RGB image + the camera's own JPEG codes -> the calibration preset."""
+    """Camera RGB image + the camera's own reference -> the calibration preset.
+
+    ``reference`` is either codes in ``reference_encoding`` or, with
+    ``reference_encoding="linear"``, linear Rec.709 light.  The camera's JPEG is
+    an sRGB-encoded image after its own rendering; a reference that is instead
+    Gamma 2.4 code needs ``reference_encoding="gamma24"``.  The choice is
+    explicit because decoding sRGB codes as Gamma 2.4 shifts every patch.
+
+    Patch means are taken **in the linear domain** on both sides.
+    """
+    if reference_encoding not in REFERENCE_ENCODINGS:
+        raise ValueError(f"unknown reference_encoding {reference_encoding!r}; "
+                         f"expected one of {REFERENCE_ENCODINGS}")
     camera_image = np.asarray(camera_image, np.float64)
-    reference_codes = np.asarray(reference_codes, np.float64)
-    if reference_codes.max() > 1.5:                    # accept 8-bit codes too
-        reference_codes = reference_codes / 255.0
+    reference = np.asarray(reference, np.float64)
     boxes = boxes or default_grid(roi or (0, 0, camera_image.shape[1], camera_image.shape[0]))
     if len(boxes) != CHART_PATCHES:
         raise ValueError(f"the chart is {CHART_PATCHES} patches, got {len(boxes)} boxes")
+    if reference_encoding != "linear" and reference.max() > 1.5:   # accept 8-bit codes too
+        reference = reference / 255.0
+    reference_linear = reference if reference_encoding == "linear" else \
+        colorspace.decode(reference, reference_encoding)
     cam_patches = patch_means(camera_image, boxes)
-    ref_patches = patch_means(reference_codes, boxes)
-    target = colorspace.decode(ref_patches, "gamma24")          # Rec.709 code -> linear
+    target = patch_means(reference_linear, boxes)
     matrix = fit_sensor_matrix(cam_patches, target, preserve_white=preserve_white)
     stats = evaluate(matrix, cam_patches, target)
     return dict(model="Sigma fp L", sensor_matrix=matrix.tolist(),
-                preserve_white=bool(preserve_white), boxes=[Box.from_any(b).as_dict() for b in boxes],
+                preserve_white=bool(preserve_white),
+                reference_encoding=reference_encoding,
+                boxes=[Box.from_any(b).as_dict() for b in boxes],
                 patches=[{"camera": [round(float(v), 6) for v in c],
                           "target_linear": [round(float(v), 6) for v in t]}
                          for c, t in zip(cam_patches, target)],
@@ -177,21 +206,32 @@ def identity_preset() -> dict:
                 usage="identity: the chain reads camera RGB untouched")
 
 
-def read_pair(dng_path, jpg_path) -> tuple[np.ndarray, np.ndarray]:
-    """Decode the chart pair with the same rules the studio uses."""
+def read_pair(dng_path, jpg_path, *, reference_encoding: str = "srgb"
+              ) -> tuple[np.ndarray, np.ndarray]:
+    """Decode the chart pair to **linear** camera RGB and **linear** reference.
+
+    The raster decoder already converts an embedded ICC profile to sRGB and
+    linearises it, so its output is linear light; asking ``calibrate`` to decode
+    it again (the old behaviour) applied the sRGB transfer twice.
+    """
     from server import decode
     camera = decode.decode(Path(dng_path).read_bytes(), Path(dng_path).name).rgb.astype(np.float64)
-    reference = decode.decode(Path(jpg_path).read_bytes(), Path(jpg_path).name)
-    # the reference must stay *codes*: undo the decoder's linearisation
-    codes = np.clip(colorspace.encode(reference.rgb.astype(np.float64), "srgb"), 0.0, 1.0)
-    return camera, codes
+    ref_sample = decode.decode(Path(jpg_path).read_bytes(), Path(jpg_path).name)
+    reference = ref_sample.rgb.astype(np.float64)
+    if reference_encoding == "gamma24":
+        # the file is Gamma 2.4 code, not sRGB: recover codes and decode explicitly
+        codes = np.clip(colorspace.encode(reference, "srgb"), 0.0, 1.0)
+        reference = colorspace.decode(codes, "gamma24")
+    return camera, reference
 
 
-def calibrate_files(dng_path, jpg_path, *, roi=None, boxes=None, out=None) -> dict:
-    camera, reference_codes = read_pair(dng_path, jpg_path)
-    if camera.shape[:2] != reference_codes.shape[:2]:
+def calibrate_files(dng_path, jpg_path, *, reference_encoding: str = "srgb",
+                    roi=None, boxes=None, out=None) -> dict:
+    camera, reference = read_pair(dng_path, jpg_path, reference_encoding=reference_encoding)
+    if camera.shape[:2] != reference.shape[:2]:
         raise ValueError("the DNG and the JPEG must have the same pixel size")
-    preset = calibrate(camera, reference_codes, roi=roi, boxes=boxes)
+    preset = calibrate(camera, reference, reference_encoding="linear",
+                       roi=roi, boxes=boxes)
     if out is not None:
         save_preset(preset, out)
     return preset

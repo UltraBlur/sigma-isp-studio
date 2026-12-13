@@ -184,10 +184,13 @@ def test_amount_zero_is_the_original(page):
     rng = np.random.default_rng(5)
     xs = rng.random((8 * 8, 3)).astype(np.float32)
     _push(page, hw, xs, 8, 8)
-    canvas = _canvas_rgba(page, 8, 8, amount=0.0)
-    original = np.clip(xs.reshape(8, 8, 3).astype(np.float64), 0, 1) ** (1 / 2.4)
-    want = np.clip(np.floor(original * 255 + 0.5), 0, 255).astype(int)
-    assert np.abs(canvas[:, :, :3].astype(int) - want).max() <= 1
+    for encoding, gamma in (("srgb-g22", 2.2), ("rec709-gamma24", 2.4)):
+        page.evaluate("enc => window.__sigma.setIspOutput(enc)", encoding)
+        canvas = _canvas_rgba(page, 8, 8, amount=0.0)
+        original = np.clip(xs.reshape(8, 8, 3).astype(np.float64), 0, 1) ** (1 / gamma)
+        want = np.clip(np.floor(original * 255 + 0.5), 0, 255).astype(int)
+        assert np.abs(canvas[:, :, :3].astype(int) - want).max() <= 1, encoding
+    page.evaluate("() => window.__sigma.setIspOutput('srgb-g22')")
 
 
 def test_full_workflow_in_the_browser(page, server, tmp_path):
@@ -237,6 +240,25 @@ def test_full_workflow_in_the_browser(page, server, tmp_path):
 
 
 def test_sd_export_zip(page, server, tmp_path):
+    """Self-contained: a sourced look exports a scored JFT; a lost source does not."""
+    cube = benchmarks.make("film")
+    lines = [f'TITLE "film"', f"LUT_3D_SIZE {cube.size3d}"]
+    for b in range(cube.size3d):
+        for g in range(cube.size3d):
+            for r in range(cube.size3d):
+                lines.append(" ".join(f"{v:.6f}" for v in cube.lut3d[b, g, r]))
+    cube_path = tmp_path / "sd_film.cube"
+    cube_path.write_text("\n".join(lines) + "\n")
+    page.set_input_files("#cubeFile", str(cube_path))
+    page.wait_for_function("() => !document.getElementById('fitBtn').disabled", timeout=20000)
+    # the default output is 2.2 (Studio package); select an equivalent 2.4
+    # definition so this case exercises the camera auto-rebuild layout
+    page.select_option("#cubeSourceOutput", "rec709-gamma24")
+    page.select_option("#ispOutput", "rec709-gamma24")
+    page.click("#fitBtn")
+    page.wait_for_function("() => document.getElementById('status').textContent.includes('拟合完成')",
+                           timeout=180000)
+
     with page.expect_download(timeout=120000) as download:
         page.click("#exportSdBtn")
     zip_path = tmp_path / "sd.zip"
@@ -246,10 +268,56 @@ def test_sd_export_zip(page, server, tmp_path):
         names = zf.namelist()
         assert any(n.startswith("fpSup/LUTDATA/") and n.endswith(".JFT") for n in names)
         assert any(n.startswith("fpSup/LUT/") for n in names)
+        assert not any(n.startswith("studio/") for n in names)
         jft = zf.read([n for n in names if n.endswith(".JFT")][0])
         decoded = jft_codec.decode(jft)
         assert decoded["chart"] is not None
-        assert decoded["key"][4] == 0  # Standard matrix synced from fit
+        assert decoded["stats"][0] > 0
+        manifest = json.loads(zf.read("manifest.json"))
+        assert manifest["scoring"] == "scored"
+        assert manifest["package"] == "camera"
+
+    # a 2.2 target must produce a Studio package, not an SD card pack
+    page.select_option("#ispOutput", "srgb-g22")
+    page.wait_for_function(
+        "() => document.getElementById('exportPathPreview').textContent.includes('studio/')",
+        timeout=15000)
+    with page.expect_download(timeout=120000) as download_studio:
+        page.click("#exportSdBtn")
+    studio_zip = tmp_path / "studio.zip"
+    download_studio.value.save_as(str(studio_zip))
+    with zipfile.ZipFile(studio_zip) as zf:
+        names = zf.namelist()
+        assert any(n.startswith("studio/") and n.endswith(".cube") for n in names)
+        assert not any(n.startswith("fpSup/") for n in names)
+        studio_manifest = json.loads(zf.read("manifest.json"))
+        assert studio_manifest["package"] == "studio"
+        assert studio_manifest["camera_auto_rebuild"] is False
+
+    # loading an independent JFT clears the source association; a scored export
+    # is refused and the unscored path yields a hardware preset, never a zero JFT
+    page.set_input_files("#jftFile", str(_write_exported_jft(page, tmp_path)))
+    page.wait_for_function("() => document.getElementById('exportMeta').textContent.includes('已导入')",
+                           timeout=30000)
+    page.click("#exportSdBtn")
+    page.wait_for_function(
+        "() => document.getElementById('status').textContent.includes('未评估')", timeout=20000)
+    with page.expect_download(timeout=120000) as download2:
+        page.click("#exportUnscoredBtn")
+    preset_zip = tmp_path / "hw.zip"
+    download2.value.save_as(str(preset_zip))
+    with zipfile.ZipFile(preset_zip) as zf2:
+        names2 = zf2.namelist()
+        assert not any(n.endswith(".JFT") for n in names2)
+        assert any(n.endswith(".hw.json") for n in names2)
+
+
+def _write_exported_jft(page, tmp_path):
+    with page.expect_download(timeout=120000) as download:
+        page.click("#exportBtn")
+    path = tmp_path / "exported.JFT"
+    download.value.save_as(str(path))
+    return path
 
 
 def test_js_and_python_ygam_encoder_agree(page):
@@ -386,3 +454,106 @@ def test_cube_color_management_selectors_and_bmd_linking(page, tmp_path):
             "blackmagic-design", "blackmagic-film", "standard", "fp"
         )
         assert decoded["key"][1:] == (exp_color, exp_gamma, 100, exp_matrix)
+
+
+def test_viewer_display_fallback_and_float_eyedropper(page):
+    """M8.3: requested vs effective display mode, fallback everywhere, float pick."""
+    page.wait_for_function("() => window.__sigma.state().hasSample", timeout=30000)
+    info = page.evaluate("() => window.__sigma.getDisplayModeInfo()")
+    assert info["effective"] == "srgb22" and info["requested"] == "srgb22"
+    assert info["activeButton"] == "srgb22"
+
+    # requesting P3 either works end-to-end or falls back everywhere
+    page.evaluate("() => window.__sigma.setDisplayMode('p3_22')")
+    info = page.evaluate("() => window.__sigma.getDisplayModeInfo()")
+    assert info["requested"] == "p3_22"
+    assert info["effective"] in ("p3_22", "srgb22")
+    assert info["activeButton"] == info["effective"]
+    assert (info["canvasColorSpace"] == "display-p3") == (info["effective"] == "p3_22")
+
+    # a throwing colour-space setter must fall back to sRGB, not leave a P3 label
+    page.evaluate("""() => {
+        const gl = document.getElementById('view').getContext('webgl2');
+        Object.defineProperty(gl, 'drawingBufferColorSpace', {
+            configurable: true,
+            get() { return 'srgb'; },
+            set() { throw new Error('synthetic rejection'); },
+        });
+    }""")
+    page.evaluate("() => window.__sigma.setDisplayMode('p3_22')")
+    info = page.evaluate("() => window.__sigma.getDisplayModeInfo()")
+    assert info["effective"] == "srgb22"
+    assert info["activeButton"] == "srgb22"
+    assert info["canvasColorSpace"] == "srgb"
+    page.evaluate("""() => {
+        const gl = document.getElementById('view').getContext('webgl2');
+        delete gl.drawingBufferColorSpace;
+    }""")
+
+    # eyedropper reads the pre-display float result when the float FBO is available
+    box = page.locator("#view").bounding_box()
+    page.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.5)
+    page.wait_for_function("() => !document.getElementById('pixelReadout').hidden", timeout=5000)
+    lab = page.inner_text("#prLab")
+    assert lab.startswith("Lab ")
+    if info["floatPick"]:
+        assert "8-bit 回退" not in lab
+    assert page._sigma_errors == []
+
+
+def test_stale_fit_cannot_overwrite_after_a_transform_change(page, tmp_path):
+    """Acceptance D: a fit in flight must not write after source/output changes."""
+    cube = benchmarks.make("film")
+    lines = [f'TITLE "film"', f"LUT_3D_SIZE {cube.size3d}"]
+    for b in range(cube.size3d):
+        for g in range(cube.size3d):
+            for r in range(cube.size3d):
+                lines.append(" ".join(f"{v:.6f}" for v in cube.lut3d[b, g, r]))
+    path = tmp_path / "stale.cube"
+    path.write_text("\n".join(lines) + "\n")
+    page.set_input_files("#cubeFile", str(path))
+    page.wait_for_function("() => !document.getElementById('fitBtn').disabled", timeout=20000)
+    page.select_option("#fitProfile", "balanced")
+    before = page.evaluate("() => window.__sigma.hwSummary().m2.slice()")
+    fp_before = page.evaluate("() => window.__sigma.getTransformFingerprint()")
+    page.click("#fitBtn")
+    page.evaluate("() => window.__sigma.setIspOutput('rec709-gamma24')")
+    fp_after = page.evaluate("() => window.__sigma.getTransformFingerprint()")
+    assert fp_before != fp_after
+    page.wait_for_function("() => !document.getElementById('fitBtn').disabled", timeout=180000)
+    after = page.evaluate("() => window.__sigma.hwSummary().m2.slice()")
+    assert after == before, "a stale fit response overwrote the new state"
+    assert page.evaluate("() => window.__sigma.getFitStats()") is None
+    assert page.evaluate("() => window.__sigma.getIspOutput()") == "rec709-gamma24"
+
+
+def test_output_switch_refreshes_direct_cube_and_invalidates_scores(page, tmp_path):
+    """R5: switching encoding refreshes reference A and clears stale results."""
+    cube = benchmarks.make("identity")
+    text = ("# FPSUP_INPUT_COLOR_SPACE rec709\n# FPSUP_INPUT_GAMMA gamma24\n"
+            "# FPSUP_OUTPUT_COLOR_SPACE rec709\n# FPSUP_OUTPUT_GAMMA gamma24\n"
+            "# FPSUP_COLOR_MATRIX standard\n# FPSUP_INPUT_RANGE unit\n" + cube.to_text())
+    path = tmp_path / "tagged.cube"
+    path.write_text(text)
+    page.set_input_files("#cubeFile", str(path))
+    page.wait_for_function("() => !document.getElementById('cubeSourceOutput').disabled", timeout=20000)
+    assert page.evaluate("() => window.__sigma.getIspOutput()") == "srgb-g22"
+    assert page.evaluate("() => document.getElementById('cubeSourceOutput').value") == "rec709-gamma24"
+
+    page.click("#cubeDirectCompareBtn")
+    page.wait_for_function("() => window.__sigma.getCompareMode()?.isCubeDirect === true",
+                           timeout=30000)
+    fp_before = page.evaluate("() => window.__sigma.getTransformFingerprint()")
+
+    with page.expect_request("**/api/cube/preview", timeout=30000) as request_info:
+        page.evaluate("() => window.__sigma.setIspOutput('rec709-gamma24')")
+    body = json.loads(request_info.value.post_data)
+    assert body["isp_output"] == "rec709-gamma24"
+    assert body["source_output"] == "rec709-gamma24"
+    fp_after = page.evaluate("() => window.__sigma.getTransformFingerprint()")
+    assert fp_before != fp_after
+    assert page.evaluate("() => window.__sigma.getFitStats()") is None
+    assert "编码已变更" in page.inner_text("#fitMeta")
+    assert "编码已变更" in page.inner_text("#exportMeta")
+    assert page.evaluate("() => window.__sigma.getCompareMode()?.isCubeDirect === true")
+    page.evaluate("() => window.__sigma.setIspOutput('srgb-g22')")

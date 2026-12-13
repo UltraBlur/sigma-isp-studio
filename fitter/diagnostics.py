@@ -14,8 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
-from core import colorspace, cube_io, deltae, isp_numpy, isp_params as K, jft_codec
-from . import sampler
+from core import checker, colorspace, cube_io, deltae, isp_numpy, isp_params as K, jft_codec
+from . import evaluation, sampler
 
 PATCH_NAMES = ["dark skin", "light skin", "blue sky", "foliage", "blue flower", "bluish green",
                "orange", "purplish blue", "moderate red", "purple", "yellow green", "orange yellow",
@@ -91,24 +91,34 @@ def _svg_radar(sector_de: np.ndarray, width: int = 320, height: int = 320) -> st
 def analyse(result) -> dict:
     cube = result.cube
     cm = getattr(result, "color_matrix", "off")
-    patches = sampler.chart_linear()
-    want_codes = np.clip(cube.apply(sampler.cube_input(patches, result.input_space, color_matrix=cm)), 0.0, 1.0)
-    want_lab = isp_numpy.lab709(want_codes)
+    # native Q20 chart, 0 EV group (the 24 names below are the JFC1 preview order)
+    src = getattr(result, "source_output", colorspace.DEFAULT_OUTPUT)
+    isp = getattr(result, "isp_output", colorspace.DEFAULT_OUTPUT)
+    patches = checker.preview()
+    render = sampler.render_target(cube, patches, result.input_space, cm,
+                                   source_output=src, isp_output=isp)
+    want_codes = render.codes
+    want_lab = isp_numpy.output_code_to_lab(want_codes, isp)
     P, tone = K.params_from_payload(result.payload)
-    fit_lab = isp_numpy.lab(patches, P, tone)
+    fit_lab = isp_numpy.output_code_to_lab(isp_numpy.code_rgb(patches, P, tone), isp)
     de = deltae.delta_e2000(fit_lab, want_lab)
 
     grey = sampler.grey_ramp()
-    g_want = isp_numpy.lab709(np.clip(cube.apply(sampler.cube_input(grey, result.input_space, color_matrix=cm)), 0, 1))
-    g_fit = isp_numpy.lab(grey, P, tone)
+    g_render = sampler.render_target(cube, grey, result.input_space, cm,
+                                     source_output=src, isp_output=isp)
+    g_want = isp_numpy.output_code_to_lab(g_render.codes, isp)
+    g_fit = isp_numpy.output_code_to_lab(isp_numpy.code_rgb(grey, P, tone), isp)
     g_de = deltae.delta_e2000(g_fit, g_want)
     grey_drift = np.abs(g_fit[:, 0] - g_want[:, 0])
 
     # saturation gain per 15 degree hue sector, measured in code RGB
     ring = _hue_ring()
-    r_want = np.clip(cube.apply(sampler.cube_input(ring, result.input_space, color_matrix=cm)), 0, 1)
+    r_render = sampler.render_target(cube, ring, result.input_space, cm,
+                                     source_output=src, isp_output=isp)
+    r_want = r_render.codes
     r_fit = np.clip(isp_numpy.code_rgb(ring, P, tone), 0, 1)
-    de_ring = deltae.delta_e2000(isp_numpy.lab709(r_fit), isp_numpy.lab709(r_want))
+    de_ring = deltae.delta_e2000(isp_numpy.output_code_to_lab(r_fit, isp),
+                                 isp_numpy.output_code_to_lab(r_want, isp))
     sectors = []
     for i in range(24):
         cw = float(np.max(r_want[i]) - np.min(r_want[i]))
@@ -122,21 +132,22 @@ def analyse(result) -> dict:
                 grey_drift=grey_drift, sectors=sectors, radar=radar)
 
 
-def chart_block(result) -> dict:
-    """The JFC1 preview block: the 0 EV chart's target vs fit, plus the camera's match %.
+def chart_block(result) -> dict | None:
+    """The JFC1 block: native 72-point scoring, 24-pair (0 EV) preview.
 
-    ``match`` is the camera's own metric (100 - 10 x mean dE76 over the chart),
-    matching ``native/conv.c conv_pct``; ΔE00 is reported separately in the page.
+    ``match`` is the camera's own metric (100 - round(10 x mean dE76 over all
+    72 native samples), ``native/conv.c conv_pct``); the 48 patch words are the
+    0 EV target/fit halves only.  Returns ``None`` when no real target exists.
     """
-    patches = sampler.chart_linear()
-    cm = getattr(result, "color_matrix", "off")
-    want_code = np.clip(result.cube.apply(sampler.cube_input(patches, result.input_space, color_matrix=cm)), 0.0, 1.0)
-    P, tone = K.params_from_payload(result.payload)
-    fit_code = np.clip(isp_numpy.code_rgb(patches, P, tone), 0.0, 1.0)
-    want_lab = isp_numpy.lab709(want_code)
-    fit_lab = isp_numpy.lab709(fit_code)
-    de76 = float(np.sqrt(np.sum((fit_lab - want_lab) ** 2, axis=-1)).mean())
-    return jft_codec.chart_values(want_code, fit_code, de76)
+    ev = evaluation.evaluate_export(
+        result.payload,
+        evaluation.EvaluationSource.from_cube(result.cube),
+        transform=evaluation.Transform(
+            result.input_space, getattr(result, "color_matrix", "off"),
+            getattr(result, "source_output", colorspace.DEFAULT_OUTPUT),
+            getattr(result, "isp_output", colorspace.DEFAULT_OUTPUT)),
+        include_chart=True)
+    return ev.chart
 
 
 def _hue_ring() -> np.ndarray:
@@ -158,6 +169,15 @@ def _hsv_to_rgb(h: float, s: float, v: float):
 # ------------------------------------------------------------------ report
 def report(result, path, *, write_png: bool = False) -> Path:
     data = analyse(result)
+    ev = evaluation.evaluate_export(
+        result.payload, evaluation.EvaluationSource.from_cube(result.cube),
+        transform=evaluation.Transform(
+            result.input_space, getattr(result, "color_matrix", "off"),
+            getattr(result, "source_output", colorspace.DEFAULT_OUTPUT),
+            getattr(result, "isp_output", colorspace.DEFAULT_OUTPUT)),
+        include_chart=True)
+    proto = ev.protocol or {}
+    val = ev.validation or {}
     diags = cube_io.diagnose(result.cube)
     result_issues = jft_codec.fp_l_issues(result.hw)
     path = Path(path)
@@ -213,11 +233,13 @@ def report(result, path, *, write_png: bool = False) -> Path:
  <code>{result.cube.source_sha256[:16]}…</code> · input space <code>{result.input_space}</code>
  · color matrix <code>{getattr(result, 'color_matrix', 'off')}</code> · {result.seconds:.1f}s</p>
 
-<h2>Result</h2>
+<h2>Result — camera protocol vs Studio validation</h2>
 <div class="kv">
- <div>ΔE00 mean / p95 / max</div><div><b>{summary['de00_mean']:.4f}</b> / {summary['de00_p95']:.4f} / {summary['de00_max']:.4f}</div>
- <div>ΔE76 mean · match</div><div>{summary['de76_mean']:.4f} · <b>{summary['match']}%</b></div>
- <div>camera baseline (jf_host_untied)</div><div>{baseline['de00_mean']:.4f} mean ΔE00 · {baseline['match']}%</div>
+ <div>protocol: native 72 ΔE76 mean / p95 / max</div><div><b>{proto.get('de76_mean', float('nan')):.4f}</b> / {proto.get('de76_p95', float('nan')):.4f} / {proto.get('de76_max', float('nan')):.4f}</div>
+ <div>protocol match (conv.c)</div><div><b>{proto.get('match', '—')}%</b></div>
+ <div>validation: native 72 ΔE00 mean / p95 / p99 / max</div><div>{val.get('de00_mean', float('nan')):.4f} / {val.get('de00_p95', float('nan')):.4f} / {val.get('de00_p99', float('nan')):.4f} / {val.get('de00_max', float('nan')):.4f}</div>
+ <div>training set (not validation)</div><div>{summary['kind']}: {summary['de00_mean']:.4f} mean ΔE00 · {summary['match']}%</div>
+ <div>camera baseline (jf_host_untied, train)</div><div>{baseline['de00_mean']:.4f} mean ΔE00 · {baseline['match']}%</div>
  <div>CKNEE · matrix shift</div><div>{'on' if result.hw.get('knee') else 'off'} · {result.hw['shift']}</div>
  <div>fp L 3.02 acceptance</div><div>{'<b>pass</b>' if not result_issues else '; '.join(result_issues)}</div>
  <div>payload SHA-256</div><div><code>{jft_codec.sha_prefix(result.payload)}</code></div>
@@ -227,14 +249,16 @@ def report(result, path, *, write_png: bool = False) -> Path:
 <table><thead><tr><th>Code</th><th>Severity</th><th>What</th><th>Fix</th></tr></thead>
 <tbody>{diag_rows}</tbody></table>
 
-<h2>24-patch chart (0 EV)</h2>
+<h2>24-patch chart (0 EV, native Q20)</h2>
 <table><thead><tr><th>#</th><th>Patch</th><th>Cube target</th><th>Fit</th><th>ΔE00</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table>
-<p class="muted">mean ΔE00 on the chart: {data['patch_de'].mean():.3f} · max {data['patch_de'].max():.3f}</p>
+<p class="muted">The JFC1 block is scored over all 72 native samples; this table previews the 24 at 0 EV.
+ mean ΔE00 on the 0 EV preview: {data['patch_de'].mean():.3f} · max {data['patch_de'].max():.3f}</p>
 
 <div class="grid">
-<div><h2>ΔE00 distribution (all fit samples)</h2>{_svg_histogram(result.sample_de00)}
-<p class="muted">See the numbers above for the exact quantiles.</p></div>
+<div><h2>ΔE00 distribution (training samples)</h2>{_svg_histogram(result.sample_de00)}
+<p class="muted">Training-set distribution, not a validation score; the protocol
+and validation numbers above are the native 72-point measurements.</p></div>
 <div><h2>Error by hue sector</h2>{_svg_radar(data['radar'])}</div>
 </div>
 

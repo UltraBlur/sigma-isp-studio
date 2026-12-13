@@ -91,7 +91,8 @@ def test_calibrate_end_to_end_on_a_synthetic_chart(tmp_path):
     # the camera's JPEG is the target rendered as Rec.709 Gamma 2.4 codes
     codes = colorspace.encode(np.clip(target, 0, 1), "gamma24")
     ref_image = _image_from_patches(codes)
-    preset = CAL.calibrate(camera_image, ref_image, roi=(0, 0, camera_image.shape[1], camera_image.shape[0]))
+    preset = CAL.calibrate(camera_image, ref_image, reference_encoding="gamma24",
+                           roi=(0, 0, camera_image.shape[1], camera_image.shape[0]))
     assert np.asarray(preset["sensor_matrix"]).shape == (3, 3)
     assert np.abs(np.asarray(preset["sensor_matrix"]) - M).max() < 1e-6
     assert preset["stats"]["after"]["de00_mean"] < 0.5
@@ -140,9 +141,10 @@ def test_read_pair_roundtrips_codes(tmp_path):
     png = tmp_path / "chart.png"
     Image.fromarray((reference * 255 + 0.5).astype(np.uint8)).save(png)
 
-    cam, ref = CAL.read_pair(npy, png)
+    cam, ref = CAL.read_pair(npy, png, reference_encoding="gamma24")
     assert cam.shape[:2] == ref.shape[:2]
-    preset = CAL.calibrate(cam, ref, roi=(0, 0, cam.shape[1], cam.shape[0]))
+    preset = CAL.calibrate(cam, ref, reference_encoding="linear",
+                           roi=(0, 0, cam.shape[1], cam.shape[0]))
     assert preset["stats"]["after"]["de00_mean"] < 2.0     # 8-bit JPEG/PNG quantisation
 
 
@@ -161,12 +163,15 @@ def test_server_calibration_endpoint(tmp_path):
     Image.fromarray((_image_from_patches(codes) * 255 + 0.5).astype(np.uint8)).save(ref_path)
 
     client = TestClient(app)
-    res = client.post("/api/calibrate",
+    res = client.post("/api/calibrate?reference_encoding=gamma24",
                       files={"camera": ("cam.npy", cam_path.read_bytes(), "application/octet-stream"),
                              "reference": ("ref.png", ref_path.read_bytes(), "image/png")})
     assert res.status_code == 200
     preset = res.json()
+    assert preset["reference_encoding"] == "gamma24"
     assert np.asarray(preset["sensor_matrix"]).shape == (3, 3)
-    assert preset["stats"]["after"]["de00_mean"] < 2.0
+    # 8-bit Gamma 2.4 code quantisation limits the floor (~2 ΔE00 in the shadow
+    # patches); the float chart pair recovers the matrix exactly.
+    assert preset["stats"]["after"]["de00_mean"] < 3.0
     identity = client.get("/api/calibrate/identity").json()
     assert np.allclose(np.asarray(identity["sensor_matrix"]), np.eye(3))

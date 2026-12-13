@@ -24,6 +24,23 @@ from . import paths
 #: sha256 of fpSup/fpSup/lut/color.py at the pinned revision
 COLOR_PY_SHA256 = "dd0134ac6e110cc02e3e0443f9480512495c5dac770e1d1d7a1748d7094910ae"
 
+#: ACES AP1 primaries with the ACES white point (D60).  The upstream model has
+#: AP0 only, so AP1 is built here from the published primaries and the *same*
+#: Bradford D60->D65 adaptation the upstream keeps in :func:`to_xyz_matrix`.
+#: This is used by the ACEScct preset, which is defined on AP1, not AP0.
+ACES_AP1_PRIMARIES = ((0.713, 0.293), (0.165, 0.830), (0.128, 0.044))
+ACES_WHITE = (0.32168, 0.33767)
+
+#: ACES S-2014-004 "AP0 to AP1" matrix (D60 in, D60 out).  The Studio never
+#: applies it directly (everything goes through XYZ), but it is the reference
+#: the AP0 -> AP1 conversion is tested against.
+AP0_TO_AP1 = np.array([
+    [1.4514393161, -0.2365107469, -0.2149285693],
+    [-0.0765537734, 1.1762296998, -0.0996759264],
+    [0.0083161484, -0.0060324498, 0.9977163014],
+], np.float64)
+AP0_TO_AP1.flags.writeable = False
+
 # fpSup/fpSup/lut/native/lvb.c L286-291: camera RGB (Q20) -> XYZ D65
 CAM_TO_XYZ_STD = np.array(
     [[570889, 124374, 301362],
@@ -69,11 +86,34 @@ def gamuts() -> dict:
     return dict(_upstream().GAMUTS)
 
 
+@lru_cache(None)
+def _aces_ap1_to_xyz() -> np.ndarray:
+    """AP1 (D60) -> XYZ D65, with the upstream's Bradford adaptation."""
+    upstream = _upstream()
+    primaries = np.array([[x, y, 1.0 - x - y] for x, y in ACES_AP1_PRIMARIES], np.float64).T
+    white = upstream.xyz_white(ACES_WHITE)
+    matrix = primaries * np.linalg.solve(primaries, white)
+    matrix = upstream.adaptation(ACES_WHITE, (0.3127, 0.3290)) @ matrix
+    matrix.flags.writeable = False
+    return matrix
+
+
+@lru_cache(None)
+def _aces_ap1_from_xyz() -> np.ndarray:
+    matrix = np.linalg.inv(_aces_ap1_to_xyz())
+    matrix.flags.writeable = False
+    return matrix
+
+
 def to_xyz_matrix(gamut: str) -> np.ndarray:
+    if gamut == "aces-ap1":
+        return _aces_ap1_to_xyz()
     return _upstream().to_xyz_matrix(gamut)
 
 
 def from_xyz_matrix(gamut: str) -> np.ndarray:
+    if gamut == "aces-ap1":
+        return _aces_ap1_from_xyz()
     return _upstream().from_xyz_matrix(gamut)
 
 
@@ -155,7 +195,9 @@ SPACES = {
     "panasonic-vlog": ("vgamut", "vlog"),
     "blackmagic-film-gen5": ("bmwg5", "film5"),
     "davinci-intermediate": ("dwg", "intermediate"),
-    "acescct": ("aces-ap0", "acescct"),
+    # ACEScct is a log curve on AP1 linear, not AP0.  The old binding used
+    # AP0, which distorted every non-neutral colour before the curve.
+    "acescct": ("aces-ap1", "acescct"),
 }
 
 
@@ -254,3 +296,86 @@ def delta_e2000(lab1, lab2) -> np.ndarray:
     tH = dHp / SH
     return (np.sqrt(np.maximum(tL * tL + tC * tC + tH * tH + RT * tC * tH, 0.0) + DELTA_E_EPS)
             - _DELTA_E_EPS_SQRT)
+
+
+# ------------------------------------------------------------------ output encoding (M6.5)
+#: Studio output encodings.  All three share sRGB/Rec.709 primaries and D65, so
+#: a change of exponent never requires a new RGB->XYZ matrix.
+OUTPUT_ENCODINGS = ("srgb-g22", "rec709-gamma24", "srgb")
+DEFAULT_OUTPUT = "srgb-g22"
+#: Camera compatibility evaluation (JFT protocol header, jf_rgb_lab) is fixed here.
+PROTOCOL_ENCODING = "rec709-gamma24"
+
+_OUTPUT_G22 = 2.2
+_OUTPUT_G24 = 2.4
+
+
+def _check_output(encoding: str) -> str:
+    if encoding not in OUTPUT_ENCODINGS:
+        raise ValueError(f"unknown output encoding {encoding!r}; expected one of {OUTPUT_ENCODINGS}")
+    return encoding
+
+
+def encode_output(linear, encoding: str = DEFAULT_OUTPUT) -> np.ndarray:
+    """Display-linear light -> output code (V = L^(1/g), sign-preserving)."""
+    _check_output(encoding)
+    x = np.asarray(linear, np.float64)
+    if encoding == "srgb-g22":
+        return np.sign(x) * np.abs(x) ** (1.0 / _OUTPUT_G22)
+    if encoding == "rec709-gamma24":
+        return np.sign(x) * np.abs(x) ** (1.0 / _OUTPUT_G24)
+    return _upstream().transfer(x, "srgb", inverse=False)
+
+
+def decode_output(code, encoding: str = DEFAULT_OUTPUT) -> np.ndarray:
+    """Output code -> display-linear light (L = V^g, sign-preserving)."""
+    _check_output(encoding)
+    x = np.asarray(code, np.float64)
+    if encoding == "srgb-g22":
+        return np.sign(x) * np.abs(x) ** _OUTPUT_G22
+    if encoding == "rec709-gamma24":
+        return np.sign(x) * np.abs(x) ** _OUTPUT_G24
+    return _upstream().transfer(x, "srgb", inverse=True)
+
+
+def convert_output_code(code, source: str, target: str) -> np.ndarray:
+    """Re-encode codes from one output definition to another, exactly once.
+
+    The primaries are shared, so this is a transfer-function change only:
+    ``V_target = encode(decode(V_source))``.  Keeping it in one place is what
+    prevents a double 2.4/2.2 conversion in the viewer or the exporter.
+    """
+    _check_output(source)
+    _check_output(target)
+    if source == target:
+        return np.asarray(code, np.float64).copy()
+    return encode_output(decode_output(code, source), target)
+
+
+def display_code(code, output_encoding: str = DEFAULT_OUTPUT, canvas: str = "srgb",
+                 inverse: bool = False) -> np.ndarray:
+    """Map output code <-> what the Viewer canvas expects.
+
+    The Viewer target is pure Gamma 2.2 on sRGB primaries (canvas label
+    ``srgb``) or on P3-D65 (canvas label ``display-p3``).  On the sRGB canvas
+    the 2.2 code is passed through unchanged; only a P3 canvas needs the
+    linear-light matrix.  ``inverse`` is the eyedropper direction.
+    """
+    _check_output(output_encoding)
+    x = np.asarray(code, np.float64)
+    if canvas not in ("srgb", "display-p3"):
+        raise ValueError(f"unknown canvas {canvas!r}; expected 'srgb' or 'display-p3'")
+    if canvas == "srgb":
+        if inverse:
+            # canvas code is 2.2; recover the configured output code
+            return convert_output_code(x, "srgb-g22", output_encoding)
+        return convert_output_code(x, output_encoding, "srgb-g22")
+
+    m709_to_p3 = from_xyz_matrix("p3d65") @ to_xyz_matrix("709")
+    if inverse:
+        lin_p3 = np.sign(x) * np.abs(x) ** _OUTPUT_G22
+        lin709 = lin_p3 @ np.linalg.inv(m709_to_p3).T
+        return encode_output(lin709, output_encoding)
+    lin709 = decode_output(x, output_encoding)
+    lin_p3 = lin709 @ m709_to_p3.T
+    return np.sign(lin_p3) * np.abs(lin_p3) ** (1.0 / _OUTPUT_G22)

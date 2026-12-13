@@ -133,13 +133,17 @@ def test_diagnostics_low_saturation():
     assert "LOW_SATURATION" in _codes(cube_io.diagnose(cube))
 
 
-def test_diagnostics_reject_non_rec709_output():
+def test_studio_reads_declared_22_output_and_rejects_unknown():
     size = 2
     table = np.zeros((size, size, size, 3))
-    text = b'# FPSUP_OUTPUT_GAMMA "linear"\n' + _cube_text(table, size)
-    cube = cube_io.Cube.parse(text)
-    assert cube.metadata["output_gamma"] == "linear"
-    assert "OUTPUT_SPACE" in _codes(cube_io.diagnose(cube))
+    # a Studio-declared 2.2 output is readable (info, not an error)
+    ok = cube_io.Cube.parse(b'# FPSUP_OUTPUT_GAMMA "gamma22"\n' + _cube_text(table, size))
+    diags = {d.code: d.severity for d in cube_io.diagnose(ok)}
+    assert diags.get("STUDIO_OUTPUT") == "info" and "OUTPUT_SPACE" not in diags
+    # an unknown declaration is still an error
+    bad = cube_io.Cube.parse(b'# FPSUP_OUTPUT_GAMMA "gamma99"\n' + _cube_text(table, size))
+    diags_bad = {d.code: d.severity for d in cube_io.diagnose(bad)}
+    assert diags_bad.get("OUTPUT_SPACE") == "error"
 
 
 # ------------------------------------------------------------------ colours
@@ -249,8 +253,10 @@ def test_identity_fit_with_standard_color_matrix_recovers_sensor_correction():
     from core import isp_numpy
     cube = benchmarks.make("identity")
     res_std = optimizer.fit(cube, color_matrix="standard", adam=80, lbfgs=30, polish_rounds=1,
+                            source_output="rec709-gamma24", isp_output="rec709-gamma24",
                             log=lambda *_: None)
     res_off = optimizer.fit(cube, color_matrix="off", adam=80, lbfgs=30, polish_rounds=1,
+                            source_output="rec709-gamma24", isp_output="rec709-gamma24",
                             log=lambda *_: None)
     # Row-major Matrix 2 (normalised per row to factor out tone-table headroom scaling)
     # should closely recover inv(M709) @ CAM_TO_XYZ_STD (diagonal > 1.2).
@@ -267,7 +273,9 @@ def test_identity_fit_with_standard_color_matrix_recovers_sensor_correction():
 
     # On true sensor RGB targets, the Standard fit restores accurate colour while the OFF fit drifts severely
     set_ = sampler.samples("chart+dense")
-    want_lab = sampler.target_lab(cube, set_.xs, color_matrix="standard")
+    want_lab = sampler.target_lab(cube, set_.xs, color_matrix="standard",
+                                  source_output="rec709-gamma24",
+                                  isp_output="rec709-gamma24")
     de_std = float(deltae.delta_e2000(isp_numpy.packed_lab(res_std.payload, set_.xs), want_lab).mean())
     de_off = float(deltae.delta_e2000(isp_numpy.packed_lab(res_off.payload, set_.xs), want_lab).mean())
     assert de_std < 0.15 and de_off > 4.0

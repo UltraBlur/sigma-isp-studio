@@ -65,7 +65,8 @@ def test_fit_verify_export(tmp_path, capsys):
     assert res.returncode == 0, res.stderr
 
     sd = tmp_path / "SD"
-    sd_cube = sd / "fpSup" / "LUT" / "film.cube"
+    # default 2.2 fit is a Studio package, not a camera auto-rebuild package
+    sd_cube = sd / "studio" / "film.cube"
     assert sd_cube.is_file()
     sd_cube_bytes = sd_cube.read_bytes()
     parsed_sd_cube = cube_io.Cube.parse(sd_cube_bytes)
@@ -74,7 +75,7 @@ def test_fit_verify_export(tmp_path, capsys):
     assert parsed_sd_cube.metadata["color_matrix"] == "standard"
     assert parsed_sd_cube.metadata["input_range"] == "unit"
     cam_sha = jft_codec.camera_identity("film.cube", len(sd_cube_bytes))
-    cache = list((sd / "fpSup" / "LUTDATA").glob("*.JFT"))
+    cache = list((sd / "studio").glob("*.JFT"))
     assert len(cache) == 1 and cache[0].name == jft_codec.sd_path(cam_sha.hex(), fp=False).split("/")[-1]
     parsed_cache = jft_codec.decode(cache[0].read_bytes())
     assert parsed_cache["key"] == (cam_sha[:8], 6, 1, 100, 0)
@@ -84,26 +85,27 @@ def test_fit_verify_export(tmp_path, capsys):
     sd_hash = tmp_path / "SD_HASH"
     assert cli.main(["export-sd", str(jft), "--cube", str(tmp_path / "film.cube"),
                      "--out", str(sd_hash), "--hash-name"]) == 0
-    hash_cache = list((sd_hash / "fpSup" / "LUTDATA").glob("*.JFT"))
+    hash_cache = list((sd_hash / "studio").glob("*.JFT"))
     assert len(hash_cache) == 1 and hash_cache[0].name == jft_codec.sd_path(cube.source_sha256).split("/")[-1]
-    assert hash_cache[0].read_bytes() == jft.read_bytes()
+    # identity is rebound and the header is re-scored against the shipped cube;
+    # the payload itself must be unchanged
+    assert jft_codec.decode(hash_cache[0].read_bytes())["payload"] == parsed["payload"]
 
-    # export-sd CAM1 default without --cube synthesises 2x2x2 placeholder
+    # without --cube a *scored* export is refused (no target to re-score);
+    # the explicit unscored path writes a labelled hardware preset, not a JFT
     sd_cam1_no_cube = tmp_path / "SD_NO_CUBE"
-    assert cli.main(["export-sd", str(jft), "--out", str(sd_cam1_no_cube)]) == 0
-    ph_cube = sd_cam1_no_cube / "fpSup" / "LUT" / "film.cube"
-    assert ph_cube.is_file()
-    ph_bytes = ph_cube.read_bytes()
-    assert cube_io.Cube.parse(ph_bytes).size3d == 2
-    ph_sha = jft_codec.camera_identity("film.cube", len(ph_bytes))
-    ph_jft = sd_cam1_no_cube / jft_codec.sd_path(ph_sha.hex(), fp=False)
-    assert ph_jft.is_file()
-    assert jft_codec.decode(ph_jft.read_bytes())["key"] == (ph_sha[:8], 6, 1, 100, 1)
+    assert cli.main(["export-sd", str(jft), "--out", str(sd_cam1_no_cube)]) == 1
+    assert not list(sd_cam1_no_cube.rglob("*.JFT"))
+    assert cli.main(["export-sd", str(jft), "--out", str(sd_cam1_no_cube),
+                     "--hardware-params"]) == 0
+    presets = list(sd_cam1_no_cube.glob("*.hw.json"))
+    assert len(presets) == 1
+    assert json.loads(presets[0].read_text())["scoring"] == "unscored"
 
 
 def test_fit_refuses_error_diagnostics(tmp_path, capsys):
     size = 2
-    lines = ['# FPSUP_OUTPUT_GAMMA "linear"', f"LUT_3D_SIZE {size}"]
+    lines = ['# FPSUP_OUTPUT_GAMMA "gamma99"', f"LUT_3D_SIZE {size}"]
     lines += ["0.5 0.5 0.5"] * (size ** 3)
     cube_path = tmp_path / "bad.cube"
     cube_path.write_text("\n".join(lines) + "\n")
@@ -134,6 +136,6 @@ def test_fit_color_matrix_off_sets_header_matrix_one(tmp_path, capsys):
     capsys.readouterr()
     parsed = jft_codec.decode((out / "identity.JFT").read_bytes())
     assert parsed["key"][4] == 1
-    sd_cube = cube_io.Cube.parse((tmp_path / "SD" / "fpSup" / "LUT" / "identity.cube").read_bytes())
+    sd_cube = cube_io.Cube.parse((tmp_path / "SD" / "studio" / "identity.cube").read_bytes())
     assert sd_cube.metadata["color_matrix"] == "off"
     assert cli.main(["verify", str(out / "identity.JFT"), "--against", str(tmp_path / "identity.cube")]) == 0

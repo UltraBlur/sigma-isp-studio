@@ -30,6 +30,8 @@ const state = {
   sampleKind: null,
   rawWbMode: "camera",
   rawHighlightMode: "clip",
+  rawDecodeMode: "auto",
+  rawExposureMode: "auto",
   exposureEv: 0,
   wbTemp: 0,
   wbTint: 0,
@@ -44,11 +46,20 @@ const state = {
   nativeContrastSeq: 0,
   view: 2,
   split: 0.5,
-  displayMode: "srgb22",   // "srgb22" | "p3_22"
+  displayMode: "srgb22",            // *effective* viewer mode ("srgb22" | "p3_22")
+  sourceOutput: "srgb-g22",         // the source LUT's declared output encoding
+  ispOutput: "srgb-g22",            // the fit output encoding (viewer + evaluation)
+  lastPackage: null,                // last package type returned by /api/export-sd
+  fitInputRange: null,              // range the current fit used ("unit" | "fp")
+  requestedDisplayMode: "srgb22",   // what the user asked for
+  effectiveDisplayMode: "srgb22",
+  canvasColorSpace: "srgb",         // what the drawing buffer really is
   cube: null,
   cubeToken: null,
   cubeName: null,
   cubeMetaEdited: false,
+  cubeDirectSeq: 0,
+  cubeDirectTimer: null,
   fitColorMatrix: null,
   firmware: false,
   calib: [1, 0, 0, 0, 1, 0, 0, 0, 1],   // sensor calibration preset (identity)
@@ -76,6 +87,9 @@ const state = {
   editMeta: { id: null, name: "当前 LUT", isp_key: null, isStock: false, summary: null },
   lookSource: "manual",
   lastFitStats: null,
+  lastEvaluation: null,      // the server's evaluation of the last export/fit
+  lastEvaluationKey: null,   // hardware fingerprint it was computed for
+  fitSeq: 0,                 // stale-response guard for asynchronous fits
   currentLookId: null,
   errors: [],
 };
@@ -190,9 +204,26 @@ function updateExportPathPreview() {
   const stem = safeCubeStem(nameInput.value);
   const isFp = el("cubeInputRange") && el("cubeInputRange").value === "fp";
   const jftTail = isFp ? "_fp.JFT" : ".JFT";
-  preview.innerHTML =
-    `<div><code>fpSup/LUT/${stem}.cube</code></div>` +
-    `<div><code>fpSup/LUTDATA/&lt;cam1&gt;${jftTail}</code></div>`;
+  const nativeSource = el("cubeColorSpace") && el("cubeColorSpace").value === "camera-linear";
+  // The server decides the package from the shipped bytes; the preview can only
+  // promise fpSup/ when the fit output is the camera's Rec.709 / Gamma 2.4.
+  const cameraPossible = selectedIspOutput() === "rec709-gamma24";
+  const lastPackage = state.lastPackage;
+  const rows = [];
+  if (cameraPossible) {
+    rows.push(`<div><code>fpSup/LUT/${stem}.cube</code></div>`);
+    rows.push(`<div><code>fpSup/LUTDATA/&lt;cam1&gt;${jftTail}</code></div>`);
+    rows.push('<div class="meta">仅当交付输入定义与拟合目标一致时才生成相机包；否则服务端返回 studio/ 包</div>');
+  } else {
+    rows.push(`<div><code>studio/${stem}.cube</code></div>`);
+    rows.push(`<div><code>studio/&lt;cam1&gt;${jftTail}</code></div>`);
+    rows.push('<div class="meta">2.2 / 非等效定义只能导出 Studio 包，不会写入 fpSup/，相机不能自动重建</div>');
+  }
+  if (lastPackage) rows.push(`<div class="meta">上次实际包类型：${lastPackage}</div>`);
+  if (nativeSource) {
+    rows.push('<div class="meta">机内识别标签：rec709 / gamma24（camera-linear 无法在 fp L 枚举中表达；目标拟合仍按 camera-linear 计算）</div>');
+  }
+  preview.innerHTML = rows.join("");
 }
 
 // ------------------------------------------------------------------ hardware
@@ -316,7 +347,7 @@ function initGL() {
   const uniforms = {};
   const names = ["uImage", "uCal", "uExposure", "uWbGain", "uTone", "uM2", "uM1", "uSplit",
     "uYcmat", "uDh", "uGs", "uGl", "uYgam", "uKneeCb", "uKneeCr", "uKneeOn", "uAmount",
-    "uView", "uSplitPos", "uCompare", "uUseCompare", "uDisplayMode"];
+    "uView", "uSplitPos", "uCompare", "uUseCompare", "uDisplayMode", "uOutputEncoding"];
   for (const name of names) uniforms[name] = gl.getUniformLocation(program, name);
   const missing = names.filter((n) => !uniforms[n] && n !== "uImage" && n !== "uCompare");
   if (missing.length) throw new Error("missing uniforms: " + missing.join(", "));
@@ -353,10 +384,18 @@ function initGL() {
   const thumbPixelBuf = new Uint8Array(thumbWidth * thumbHeight * 4);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
+  // float read-back target for the eyedropper: the pre-display Rec.709 2.4 result
+  const pickTex = makeTex(gl.NEAREST);
+  gl.bindTexture(gl.TEXTURE_2D, pickTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 1, 1, 0, gl.RGBA, gl.FLOAT, null);
+  const pickFbo = gl.createFramebuffer();
+  const floatPickAvailable = Boolean(gl.getExtension("EXT_color_buffer_float"));
+
   Object.assign(glState, {
     gl, program, uniforms, imageTex, toneTex, compareToneTex, compareTex, compareFbo,
     compareWidth: 0, compareHeight: 0,
     thumbToneTex, thumbTex, thumbFbo, thumbWidth, thumbHeight, thumbPixelBuf, thumbImageData: null,
+    pickTex, pickFbo, pickWidth: 0, pickHeight: 0, floatPickAvailable,
     canvas,
   });
 }
@@ -454,15 +493,32 @@ function setDisplayMode(mode) {
   if (mode !== "srgb22" && mode !== "p3_22") {
     throw new Error(`unsupported displayMode: ${mode}`);
   }
-  state.displayMode = mode;
+  state.requestedDisplayMode = mode;
+  // separation of requested and effective: a rejected P3 request must fall
+  // back on *every* surface (canvas, shader mode, buttons, label, thumbnails,
+  // eyedropper), never leave the UI claiming P3 while the buffer is sRGB.
+  let accepted;
+  if (mode === "p3_22") {
+    accepted = applyDrawingBufferColorSpace("p3_22");
+  } else {
+    try { applyDrawingBufferColorSpace("srgb22"); } catch { /* canvas defaults to sRGB */ }
+    accepted = true;
+  }
+  state.displayMode = accepted ? mode : "srgb22";
+  state.effectiveDisplayMode = state.displayMode;
+  state.canvasColorSpace = accepted && mode === "p3_22" ? "display-p3" : "srgb";
   document.querySelectorAll("#viewerCsSeg .seg-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.display === mode);
+    const on = btn.dataset.display === state.displayMode;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+    if (btn.dataset.display === mode) btn.dataset.requested = "true";
+    else delete btn.dataset.requested;
   });
-  applyDrawingBufferColorSpace(mode);
   draw();
   state.thumbGen += 1;
   clearTimeout(thumbTimer);
   flushThumbnailQueue();
+  refreshPixelReadout();
   return state.displayMode;
 }
 
@@ -521,19 +577,25 @@ function applyUniforms(
   gl.uniform1f(uniforms.uUseCompare, useCompare);
   const dispMode = displayModeOverride === null ? displayModeInt() : displayModeOverride;
   gl.uniform1i(uniforms.uDisplayMode, dispMode);
+  gl.uniform1i(uniforms.uOutputEncoding, state.ispOutput === "rec709-gamma24" ? 1 : 0);
 }
 
 function renderCompareTexture() {
   const { gl } = glState;
   const s = state.sample;
   if (!gl || !s || !state.compareMode) return;
-  if (glState.compareWidth !== s.width || glState.compareHeight !== s.height) {
+  if (state.compareMode.isCubeDirect) {
+    scheduleDirectCubeRefresh();
+    return;
+  }
+  if (glState.compareIsFloat || glState.compareWidth !== s.width || glState.compareHeight !== s.height) {
     gl.bindTexture(gl.TEXTURE_2D, glState.compareTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, s.width, s.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, glState.compareFbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, glState.compareTex, 0);
     glState.compareWidth = s.width;
     glState.compareHeight = s.height;
+    glState.compareIsFloat = false;
   }
   uploadToneTo(glState.compareToneTex, state.compareMode.hw);
   gl.bindFramebuffer(gl.FRAMEBUFFER, glState.compareFbo);
@@ -646,6 +708,7 @@ function buildSampleThumb(data) {
 }
 
 function setSampleImage(width, height, data) {
+  invalidateDirectCube();
   state.sample = { width, height, data };
   state.sampleThumb = buildSampleThumb(data);
   uploadSample();
@@ -653,6 +716,7 @@ function setSampleImage(width, height, data) {
   if (state.hw) drawCurvePanel();
   el("sampleMeta").textContent = `${width}×${height} 相机线性 RGB`;
   scheduleThumbnailRefresh(120);
+  if (state.compareMode && state.compareMode.isCubeDirect) scheduleDirectCubeRefresh(150);
 }
 
 const COLORCHECKER_SRGB = [
@@ -1042,6 +1106,7 @@ function initModuleToolbars() {
 }
 
 function syncAll() {
+  invalidateEvaluation();
   uploadTone();
   draw();
   drawCurvePanel();
@@ -2771,8 +2836,10 @@ function drawWaveform(ctx, canvas, data, w, h) {
     ctx.fillStyle = isMajor ? "#94a3b8" : "#6b7280";
     ctx.fillText(String(ire), padL - 4, gy + 3);
   }
-  // 18% linear mid-grey in Gamma 2.4 Rec.709 code (~48.95 IRE)
-  const midGreyIre = Math.pow(0.18, 1 / 2.4) * 100;
+  // 18% display-linear mid-grey in the current output code (45.87 IRE at 2.2,
+  // 48.95 IRE when the explicit legacy 2.4 output is selected)
+  const midGreyGamma = (state.ispOutput === "rec709-gamma24") ? 2.4 : 2.2;
+  const midGreyIre = Math.pow(0.18, 1 / midGreyGamma) * 100;
   const midY = Math.round(padT + (1 - midGreyIre / 100) * (plotH - 1)) + 0.5;
   ctx.strokeStyle = "rgba(217, 155, 56, 0.30)";
   ctx.setLineDash([2, 3]);
@@ -3110,7 +3177,10 @@ async function api(path, options = {}) {
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch { /* text */ }
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const error = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    error.status = res.status;
+    error.detail = detail;
+    throw error;
   }
   return res;
 }
@@ -3122,6 +3192,120 @@ function hwForUpload() {
     ceq: hw.ceq, ygam: hw.ygam, knee: hw.knee,
     tone: btoa(String.fromCharCode(...new Uint8Array(new Uint16Array(hw.tone).buffer))),
   };
+}
+
+function currentTransformFingerprint() {
+  return JSON.stringify({
+    cube: state.cubeToken || null,
+    cube_sha: state.cube ? state.cube.summary.sha256 : null,
+    space: selectedFitInputSpace(),
+    matrix: selectedFitColorMatrix(),
+    source_output: selectedSourceOutput(),
+    isp_output: selectedIspOutput(),
+  });
+}
+
+function hardwareFingerprint() {
+  return JSON.stringify({ hw: hwForUpload(), transform: currentTransformFingerprint() });
+}
+
+function invalidateFitSeq() {
+  // any source / transform / output change makes an in-flight fit stale
+  state.fitSeq += 1;
+}
+
+function invalidateEvaluation() {
+  if (!state.lastEvaluation || !state.lastEvaluationKey) return;
+  if (state.lastEvaluationKey !== hardwareFingerprint()) {
+    state.lastEvaluation = null;
+    state.lastEvaluationKey = null;
+    state.lastFitStats = null;
+    renderEvaluation(null);
+    const fitRes = el("fitResult");
+    if (fitRes) {
+      fitRes.hidden = true;
+      fitRes.innerHTML = "";
+    }
+    if (el("exportMeta")) {
+      el("exportMeta").textContent = "评估已失效（参数已修改）；导出时会按当前表重新计算。";
+    }
+  }
+}
+
+function clearCubeAssociation(reason) {
+  if (!state.cubeToken && !state.cube) return;
+  invalidateFitSeq();
+  state.cubeToken = null;
+  state.cube = null;
+  state.cubeName = null;
+  state.fitColorMatrix = null;
+  noteEvaluation(null);
+  const pill = el("cubeFilePill");
+  if (pill) {
+    pill.textContent = "未关联源 LUT";
+    pill.classList.add("is-empty");
+  }
+  if (el("cubeMeta")) el("cubeMeta").textContent = reason || "未关联源 LUT：导出将没有参考评分";
+}
+
+function renderEvaluation(evaluation) {
+  const node = el("exportMeta");
+  if (!node) return;
+  if (!evaluation) {
+    node.textContent = "";
+    return;
+  }
+  if (evaluation.target_status !== "evaluated" || !evaluation.protocol) {
+    node.textContent = "未评估（无参考 LUT）· 文件头为零占位，机内会显示 100%，不代表准确度";
+    return;
+  }
+  const p = evaluation.protocol;
+  const v = evaluation.validation || {};
+  node.textContent =
+    `协议 ΔE76 均值 ${fmt(p.de76_mean, 4)} · p95 ${fmt(p.de76_p95, 4)} · 最大 ${fmt(p.de76_max, 4)}` +
+    ` · Match ${p.match}% ｜ 原生色卡 ΔE00 均值 ${fmt(v.de00_mean, 4)} · p95 ${fmt(v.de00_p95, 4)}` +
+    ` · p99 ${fmt(v.de00_p99, 4)} · 最大 ${fmt(v.de00_max, 4)}` +
+    ` ｜ 源 ${evaluation.source && evaluation.source.source_sha256 ? evaluation.source.source_sha256.slice(0, 8) : "—"}` +
+    ` ｜ ${evaluation.transform.input_space} / ${evaluation.transform.color_matrix}`;
+}
+
+function noteEvaluation(evaluation) {
+  state.lastEvaluation = evaluation || null;
+  state.lastEvaluationKey = evaluation ? hardwareFingerprint() : null;
+  renderEvaluation(evaluation);
+}
+
+function exportRequestBody(requireScore) {
+  const meta = selectedExportMetadata();
+  return {
+    hw: hwForUpload(),
+    chart: true,
+    cube_sha16: state.cube ? state.cube.summary.sha256.slice(0, 16) : null,
+    cube_token: state.cubeToken,
+    cube_name: safeCubeStem(
+      (el("exportName") && el("exportName").value.trim()) || state.cubeName || "studio"
+    ),
+    source_input_space: selectedFitInputSpace(),
+    source_color_matrix: selectedFitColorMatrix(),
+    source_output: selectedSourceOutput(),
+    isp_output: selectedIspOutput(),
+    // the range the reference fit used; a mismatch with the delivered cube
+    // means the score is not a camera score and the package degrades to studio/
+    fit_input_range: state.fitInputRange || null,
+    require_score: requireScore,
+    ...meta,
+  };
+}
+
+function explainMissingTarget(err) {
+  const detail = err && err.detail;
+  const status = detail && detail.target_status;
+  if (err && err.status === 409 && status === "no_reference_lut") {
+    setStatus("未评估：没有关联的参考 LUT，已拒绝带评分导出", "error");
+    showToast("无参考 LUT，未评估。请重新关联 .cube，或使用「无评分导出（仅硬件参数）」", "warning", 4200);
+    return true;
+  }
+  return false;
 }
 
 function hwFromServer(payload) {
@@ -3172,6 +3356,8 @@ function syncPreControlsUI() {
 function setRawDecodeVisible(isDng, wbMode = "camera", highlightMode = "clip") {
   state.rawWbMode = wbMode;
   state.rawHighlightMode = highlightMode;
+  state.rawDecodeMode = decodeMode || "auto";
+  state.rawExposureMode = exposureMode || "auto";
   const group = el("rawDecodeGroup");
   const wbSel = el("rawWbMode");
   const hlSel = el("rawHighlightMode");
@@ -3207,6 +3393,8 @@ async function loadSampleFloat32(token) {
 
 function formatSampleMeta(info) {
   return `${info.source} · ${info.width}×${info.height} · ${info.kind} · ${info.bit_depth}-bit` +
+    (info.decode_path ? ` · ${info.decode_path}` : "") +
+    (info.exposure_strategy ? ` · exp=${info.exposure_strategy}` : "") +
     (info.note ? ` · ${info.note}` : "");
 }
 
@@ -3215,12 +3403,15 @@ async function loadServerSample(file) {
   form.append("file", file);
   form.append("wb_mode", "camera");
   form.append("highlight_mode", "clip");
+  form.append("raw_mode", "auto");
+  form.append("exposure_mode", "auto");
   setStatus(`载入样张 ${file.name}…`);
   const res = await api("/api/sample", { method: "POST", body: form });
   const info = await res.json();
   state.sampleToken = info.token;
   state.sampleKind = info.kind;
-  setRawDecodeVisible(info.kind === "dng", info.wb_mode || "camera", info.highlight_mode || "clip");
+  setRawDecodeVisible(info.kind === "dng", info.wb_mode || "camera", info.highlight_mode || "clip",
+                      info.raw_mode || "auto", info.exposure_mode || "auto");
   await loadSampleFloat32(info.token);
   const pill = el("sampleFilePill");
   if (pill) {
@@ -3228,8 +3419,65 @@ async function loadServerSample(file) {
     pill.classList.remove("is-empty");
   }
   el("sampleMeta").textContent = formatSampleMeta(info);
+  const dngBtn = el("builtinDngBtn");
+  if (dngBtn) dngBtn.classList.remove("active");
   setStatus(`已载入 ${info.source}`, "ok");
   showToast(`已载入样张 ${info.source}`, "ok");
+}
+
+async function initBuiltinDngButton() {
+  const btn = el("builtinDngBtn");
+  if (!btn) return;
+  try {
+    const res = await api("/api/sample/builtins");
+    const info = await res.json();
+    const list = info.samples || [];
+    const preferred = list.find((s) => s.ext === "dng") || list[0];
+    if (!preferred) {
+      btn.hidden = true;
+      return;
+    }
+    btn.dataset.sampleName = preferred.name;
+    btn.textContent = `常驻 DNG · ${preferred.name}`;
+    btn.hidden = false;
+  } catch {
+    btn.hidden = true;
+  }
+}
+
+async function loadBuiltinDngSample(name) {
+  const btn = el("builtinDngBtn");
+  const sampleName = name || (btn && btn.dataset.sampleName);
+  if (!sampleName) return;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = `正在解码 ${sampleName}…`;
+  }
+  setStatus(`解码常驻 DNG ${sampleName}…`);
+  try {
+    const res = await api(`/api/sample/builtin/${encodeURIComponent(sampleName)}`, { method: "POST" });
+    const info = await res.json();
+    state.sampleToken = info.token;
+    state.sampleKind = info.kind;
+    setRawDecodeVisible(info.kind === "dng", info.wb_mode || "camera", info.highlight_mode || "clip",
+                      info.raw_mode || "auto", info.exposure_mode || "auto");
+    await loadSampleFloat32(info.token);
+    document.querySelectorAll("#testSegmented .seg-btn").forEach((b) => b.classList.remove("active"));
+    if (btn) btn.classList.add("active");
+    const pill = el("sampleFilePill");
+    if (pill) {
+      pill.textContent = `常驻 · ${info.source || sampleName}`;
+      pill.classList.remove("is-empty");
+    }
+    el("sampleMeta").textContent = formatSampleMeta(info);
+    setStatus(`已载入常驻测试图 ${info.source}`, "ok");
+    showToast(`已载入常驻 DNG：${info.source}`, "ok");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = `常驻 DNG · ${sampleName}`;
+    }
+  }
 }
 
 async function redecodeServerSample() {
@@ -3238,6 +3486,8 @@ async function redecodeServerSample() {
   const hlSel = el("rawHighlightMode");
   state.rawWbMode = wbSel.value;
   state.rawHighlightMode = hlSel.value;
+  if (el("rawDecodeMode")) state.rawDecodeMode = el("rawDecodeMode").value;
+  if (el("rawExposureMode")) state.rawExposureMode = el("rawExposureMode").value;
   wbSel.disabled = true;
   hlSel.disabled = true;
   setStatus(`RAW 重解码 (${state.rawWbMode} / ${state.rawHighlightMode})…`);
@@ -3245,7 +3495,8 @@ async function redecodeServerSample() {
     const res = await api(`/api/sample/${state.sampleToken}/redecode`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ wb_mode: state.rawWbMode, highlight_mode: state.rawHighlightMode }),
+      body: JSON.stringify({ wb_mode: state.rawWbMode, highlight_mode: state.rawHighlightMode,
+                             raw_mode: state.rawDecodeMode, exposure_mode: state.rawExposureMode }),
     });
     const info = await res.json();
     await loadSampleFloat32(info.token);
@@ -3370,6 +3621,57 @@ function selectedFitColorMatrix() {
   return cm === "off" ? "off" : "standard";
 }
 
+// The camera's FPSUP_INPUT_RANGE reading of the source cube ("unit" | "fp").
+// The same value drives the fit, the preview and the delivered .cube tags.
+function selectedFitInputRange() {
+  const node = el("cubeInputRange");
+  return node && node.value === "fp" ? "fp" : "unit";
+}
+
+function selectedSourceOutput() {
+  const node = el("cubeSourceOutput");
+  return (node && node.value) || state.sourceOutput || "srgb-g22";
+}
+
+function selectedIspOutput() {
+  const node = el("ispOutput");
+  state.ispOutput = (node && node.value) || state.ispOutput || "srgb-g22";
+  return state.ispOutput;
+}
+
+function syncOutputConfigUI() {
+  invalidateFitSeq();
+  // a stale direct-.cube reference texture and any in-flight comparison must die
+  invalidateDirectCube();
+  invalidateEvaluation();
+  const src = selectedSourceOutput();
+  const isp = selectedIspOutput();
+  if (el("viewerTargetLabel")) {
+    el("viewerTargetLabel").textContent = isp === "rec709-gamma24"
+      ? "目标 Gamma 2.4（兼容）" : "目标 Gamma 2.2";
+  }
+  // the ROI/target and the viewer code space changed: old scores are invalid
+  state.lastEvaluation = null;
+  state.lastEvaluationKey = null;
+  state.lastFitStats = null;
+  const fitRes = el("fitResult");
+  if (fitRes) { fitRes.hidden = true; fitRes.innerHTML = ""; }
+  if (el("fitMeta")) el("fitMeta").textContent = "编码已变更：旧拟合成绩失效，请重新拟合。";
+  if (el("exportMeta")) el("exportMeta").textContent = "编码已变更：旧导出成绩与评估已失效。";
+  if (el("cubeMeta")) {
+    const meta = (el("cubeMeta").textContent || "").replace(/ · 输出 \S+ → \S+$/, "");
+    el("cubeMeta").textContent = `${meta} · 输出 ${src} → ${isp}`;
+  }
+  draw();
+  state.thumbGen += 1;
+  flushThumbnailQueue();
+  // the export layout depends on the fit output (camera layout vs studio/)
+  updateExportPathPreview();
+  if (state.compareMode && state.compareMode.isDirectCube) {
+    scheduleDirectCubeRefresh(120);
+  }
+}
+
 function selectedExportMetadata() {
   const space = el("cubeColorSpace").value;
   const gamma = el("cubeInputGamma").value;
@@ -3393,10 +3695,16 @@ async function loadCube(file) {
   setStatus(`解析 ${file.name}…`);
   const res = await api("/api/cube", { method: "POST", body: form });
   const info = await res.json();
+  invalidateDirectCube();
+  invalidateFitSeq();
   state.cubeToken = info.token;
   state.cube = info;
   state.cubeName = file.name;
   populateCubeColorControls(info);
+  if (info.source_output && el("cubeSourceOutput")) {
+    el("cubeSourceOutput").value = info.source_output;
+  }
+  syncOutputConfigUI();
   const cubePill = el("cubeFilePill");
   if (cubePill) {
     cubePill.textContent = `${file.name} (${info.summary.size3d}³)`;
@@ -3413,6 +3721,10 @@ async function loadCube(file) {
     ` · 输入 ${selectedFitInputSpace()}`;
   renderDiagnostics(info.diagnostics);
   el("fitBtn").disabled = false;
+  if (el("cubeDirectCompareBtn")) el("cubeDirectCompareBtn").disabled = false;
+  if (state.compareMode && state.compareMode.isCubeDirect) {
+    scheduleDirectCubeRefresh(50);
+  }
   setStatus(`已载入 ${file.name}`, "ok");
   showToast(`已载入 LUT: ${file.name}`, "ok");
 }
@@ -3444,6 +3756,14 @@ function setFitBtnLoading(loading) {
 
 async function runFit() {
   if (!state.cubeToken) return;
+  const profileSel = el("fitProfile");
+  const profile = profileSel ? profileSel.value : "legacy";
+  if (profile === "adaptive" && !state.sampleToken) {
+    showToast("adaptive 需要先载入一张样图（当前没有可用的真实图片）", "warning", 3600);
+    setStatus("adaptive 缺少已选样图", "error");
+    return;
+  }
+  const seq = ++state.fitSeq;
   el("fitBtn").disabled = true;
   setFitBtnLoading(true);
   const inputSpace = selectedFitInputSpace();
@@ -3456,22 +3776,42 @@ async function runFit() {
         cube_token: state.cubeToken,
         input_space: inputSpace,
         color_matrix: colorMatrix,
+        profile: el("fitProfile") ? el("fitProfile").value : "legacy",
+        seed: el("fitSeed") && el("fitSeed").value !== ""
+          ? Number(el("fitSeed").value) : null,
+        objective_version: el("fitObjective") && el("fitObjective").value !== "auto"
+          ? el("fitObjective").value : null,
+        source_output: selectedSourceOutput(),
+        isp_output: selectedIspOutput(),
+        input_range: selectedFitInputRange(),
+        sample_tokens: (el("fitProfile") && el("fitProfile").value === "adaptive"
+          && state.sampleToken) ? [state.sampleToken] : [],
         adam: 150,
         lbfgs: 40,
       }),
     });
     const info = await res.json();
+    if (seq !== state.fitSeq) return;   // a newer fit or a different LUT superseded this
     state.hw = hwFromServer(info.hw);
     state.ycSatShape = Math.hypot(...state.hw.ycmat.slice(3, 7)) > 2
       ? state.hw.ycmat.slice(3, 7)
       : NEUTRAL_YC.slice(3, 7);
     state.fitColorMatrix = info.color_matrix || colorMatrix;
+    state.fitInputRange = info.input_range || selectedFitInputRange();
     state.lookSource = "cube-fit";
-    state.lastFitStats = {
-      match: info.stats.match,
-      de00_mean: info.stats.de00_mean,
-      de00_p95: info.stats.de00_p95,
-    };
+    const fitProto = (info.evaluation || {}).protocol;
+    const fitVal = (info.evaluation || {}).validation;
+    state.lastFitStats = fitProto ? {
+      kind: "protocol",
+      match: fitProto.match,
+      de76_mean: fitProto.de76_mean,
+      de00_mean: fitVal ? fitVal.de00_mean : null,
+      de00_p95: fitVal ? fitVal.de00_p95 : null,
+      metrics_version: (info.evaluation || {}).metrics_version,
+      source_output: info.source_output,
+      isp_output: info.isp_output,
+    } : null;
+    state.lastFitProfile = info.profile || "legacy";
     state.currentLookId = null;
     state.editMeta = {
       id: null,
@@ -3485,23 +3825,37 @@ async function runFit() {
     }
     if (state.hw.m1.some((v, i) => v !== state.hw.m2[i])) el("linkMat").checked = false;
     syncAll();
+    noteEvaluation(info.evaluation);
     const s = info.stats, b = info.baseline;
+    const ev = info.evaluation || {};
+    const proto = ev.protocol;
+    const val = ev.validation;
     const fitRes = el("fitResult");
     if (fitRes) {
       fitRes.hidden = false;
       fitRes.innerHTML =
-        `<span class="result-pill is-accent">Match ${s.match}%</span>` +
-        `<span class="result-pill">ΔE00 ${fmt(s.de00_mean, 4)}</span>` +
-        `<span class="result-pill">p95 ${fmt(s.de00_p95, 4)}</span>` +
+        (proto ? `<span class="result-pill is-accent">Match ${proto.match}%</span>` : "") +
+        (val ? `<span class="result-pill">原生色卡 ΔE00 ${fmt(val.de00_mean, 4)}</span>` +
+               `<span class="result-pill">p95 ${fmt(val.de00_p95, 4)}</span>` : "") +
+        `<span class="result-pill">训练 ${fmt(s.de00_mean, 4)}</span>` +
+        `<span class="result-pill">${info.profile_final || info.profile || "legacy"}</span>` +
         `<span class="result-pill">${info.seconds}s</span>`;
     }
     if (el("fitSaveLookBtn")) el("fitSaveLookBtn").hidden = false;
     syncLookStripSelection();
     el("fitMeta").textContent =
-      `ΔE00 均值 ${fmt(s.de00_mean, 4)} / p95 ${fmt(s.de00_p95, 4)} · match ${s.match}%` +
-      ` · 输入 ${info.input_space} (${state.fitColorMatrix}) · 机内基线 ${fmt(b.de00_mean, 4)} · ${info.seconds}s`;
-    setStatus(`拟合完成：ΔE00 ${fmt(s.de00_mean, 4)}`, "ok");
-    showToast(`拟合完成 · Match ${s.match}% · ΔE00 ${fmt(s.de00_mean, 4)}`, "ok");
+      (proto
+        ? `协议 ΔE76 ${fmt(proto.de76_mean, 4)} / p95 ${fmt(proto.de76_p95, 4)} · Match ${proto.match}% · ` +
+          `原生色卡 ΔE00 ${fmt(val.de00_mean, 4)} / p95 ${fmt(val.de00_p95, 4)} · `
+        : "未评估（无参考 LUT）· ") +
+      `训练集 ΔE00 ${fmt(s.de00_mean, 4)}（非验证） · ${info.profile || "legacy"} 采样` +
+      (info.images ? `（样图 ${info.images} 张）` : "") +
+      ` · 输入 ${info.input_space} (${state.fitColorMatrix})` +
+      ` · 机内基线 ${fmt(b.de00_mean, 4)} · ${info.seconds}s`;
+    setStatus(`拟合完成：协议 ΔE76 ${proto ? fmt(proto.de76_mean, 4) : "—"}`, "ok");
+    showToast(proto
+      ? `拟合完成 · Match ${proto.match}% · 原生色卡 ΔE00 ${fmt(val.de00_mean, 4)}`
+      : "拟合完成 · 未评估", "ok");
   } catch (err) {
     setStatus(`拟合失败：${err.message}`, "error");
     showToast(`拟合失败：${err.message}`, "error");
@@ -3511,50 +3865,66 @@ async function runFit() {
   }
 }
 
-async function exportJft() {
+async function exportJft(requireScore = true) {
   try {
-    setStatus("导出 .JFT…");
+    setStatus(requireScore ? "导出 .JFT…" : "无评分导出 .JFT…");
+    const body = exportRequestBody(requireScore);
     const res = await api("/api/export", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hw: hwForUpload(), chart: true,
-        cube_sha16: state.cube ? state.cube.summary.sha256.slice(0, 16) : null }),
+      body: JSON.stringify(body),
     });
     const info = await res.json();
     download(b64ToBlob(info.jft, "application/octet-stream"), info.name);
-    el("exportMeta").textContent =
-      `${info.bytes} bytes · 导入器 ${info.import_receipt.accepted ? "接受" : "拒绝"}` +
-      (info.import_receipt.accepted ? ` (${info.import_receipt.format})` : "");
-    setStatus("已导出 .JFT", "ok");
-    showToast(`已导出 ${info.name}`, "ok");
+    noteEvaluation(info.evaluation);
+    const suffix = info.scoring === "scored" ? "" : " · 未评估（无参考 LUT）";
+    const meta = el("exportMeta");
+    const metrics = meta.textContent;
+    meta.textContent = `${info.bytes} bytes · 导入器 ${info.import_receipt.accepted ? "接受" : "拒绝"}` +
+      (info.import_receipt.accepted ? ` (${info.import_receipt.format})` : "") + suffix +
+      (metrics ? ` ｜ ${metrics}` : "");
+    setStatus(info.scoring === "scored" ? "已导出 .JFT" : "已导出无评分 .JFT", "ok");
+    showToast(info.scoring === "scored" ? `已导出 ${info.name}` : `已导出 ${info.name}（未评估）`, "ok");
   } catch (err) {
+    if (explainMissingTarget(err)) return;
     setStatus(`导出失败：${err.message}`, "error");
     showToast(`导出失败：${err.message}`, "error");
   }
 }
 
-async function exportSd() {
+async function exportSd(requireScore = true) {
   try {
-    const meta = selectedExportMetadata();
-    const exportStem = safeCubeStem(
-      (el("exportName") && el("exportName").value.trim()) ||
-      state.cubeName ||
-      (state.cube ? state.cube.summary.title : "studio")
-    );
+    const body = exportRequestBody(requireScore);
+    const exportStem = body.cube_name;
     const res = await api("/api/export-sd", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        hw: hwForUpload(),
-        chart: true,
-        cube_sha16: state.cube ? state.cube.summary.sha256.slice(0, 16) : null,
-        cube_token: state.cubeToken,
-        cube_name: exportStem,
-        ...meta,
-      }),
+      body: JSON.stringify(body),
     });
     download(await res.blob(), `sigma-isp-${exportStem}.zip`);
-    setStatus(`已导出 SD 包 (${meta.input_space} / ${meta.input_gamma} / ${meta.color_matrix} / ${meta.input_range})`, "ok");
-    showToast(`已导出 SD 卡包 (${exportStem})`, "ok");
+    const scoring = res.headers.get("X-Scoring") || "unscored";
+    const pkg = res.headers.get("X-Package") || "studio";
+    state.lastPackage = pkg;
+    // the ZIP carries manifest.json; the numbers shown here are the same ones
+    const meta = body;
+    const defn = `(${meta.input_space} / ${meta.input_gamma} / ${meta.color_matrix} / ${meta.input_range})`;
+    const camera = pkg === "camera";
+    setStatus((camera
+      ? `已导出相机 SD 卡包 ${defn}：可把 fpSup/ 拷到卡根目录`
+      : `已导出 Studio 包 ${defn}：位于 studio/，相机不能自动重建，请勿放入 fpSup/`) +
+      (scoring === "scored" ? "" : " · 未评估"), "ok");
+    showToast(camera
+      ? `已导出相机 SD 卡包 (${exportStem})` + (scoring === "scored" ? "" : " · 未评估")
+      : `已导出 Studio 包 (${exportStem}) · 不写入 fpSup/` +
+        (scoring === "scored" ? "" : " · 未评估"),
+      camera ? "ok" : "warning", camera ? 2000 : 4200);
+    if (el("exportMeta")) {
+      el("exportMeta").textContent = camera
+        ? "相机包：fpSup/LUT + fpSup/LUTDATA，可直接拷卡"
+        : "Studio 包：studio/ 内为已烘焙目标的 cube + 按交付定义评分的 JFT；相机无法自动重建";
+    }
+    updateExportPathPreview();
+    if (scoring !== "scored") renderEvaluation(null);
   } catch (err) {
+    if (explainMissingTarget(err)) return;
     setStatus(`SD 导出失败：${err.message}`, "error");
     showToast(`SD 导出失败：${err.message}`, "error");
   }
@@ -3594,12 +3964,20 @@ async function exportAllLooksSd() {
     const ymd = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`;
     const filename = (m && m[1]) || (folder ? `${folder}.zip` : `sigma-fpl-sd-${ymd}.zip`);
     download(await res.blob(), filename);
-    const msg = `已导出 ${count} 支自定义风格到 ${filename}`;
+    const cameras = Number(res.headers.get("X-Export-Camera") || 0);
+    const studios = Number(res.headers.get("X-Export-Studio") || 0);
+    const presets = Number(res.headers.get("X-Export-Presets") || 0);
+    const mixed = cameras + studios + presets;
+    const mix = mixed > 0
+      ? `（相机包 ${cameras} · Studio 包 ${studios}` + (presets ? ` · 硬件预设 ${presets}` : "") + "）"
+      : "";
+    const msg = `已导出 ${count} 支自定义风格到 ${filename}${mix}`;
     if (el("exportMeta")) {
-      el("exportMeta").textContent = `${msg} · 含 fpSup/LUT + fpSup/LUTDATA + manifest.json`;
+      el("exportMeta").textContent =
+        `${msg} · 仅相机包写入 fpSup/；Studio 包位于 studio/，不能机内自动重建`;
     }
     setStatus(msg, "ok");
-    showToast(msg, "ok", 3000);
+    showToast(msg, "ok", 3600);
   } catch (err) {
     setStatus(`批量导出失败：${err.message}`, "error");
     showToast(`批量导出失败：${err.message}`, "error", 3600);
@@ -3618,7 +3996,9 @@ async function importJft(file) {
     ? state.hw.ycmat.slice(3, 7)
     : NEUTRAL_YC.slice(3, 7);
   if (state.hw.m1.some((v, i) => v !== state.hw.m2[i])) el("linkMat").checked = false;
+  invalidateDirectCube();
   state.lookSource = "jft-import";
+  clearCubeAssociation("导入 .JFT 后未关联源 LUT：导出将没有参考评分");
   state.lastFitStats = null;
   state.currentLookId = null;
   state.editMeta = {
@@ -3630,7 +4010,9 @@ async function importJft(file) {
   };
   syncAll();
   syncLookStripSelection();
-  const msg = `已导入 ${file.name} · JFIT v${info.jfit_version} · ${info.issues.length ? info.issues.join("; ") : "fp L 合规"}`;
+  const msg = `已导入 ${file.name} · JFIT v${info.jfit_version} · ` +
+    (info.issues.length ? info.issues.join("; ") : "fp L 合规") +
+    " · 输出编码未声明，按当前拟合输出解释";
   el("exportMeta").textContent = msg;
   const sub = el("importSubMeta");
   if (sub) { sub.hidden = false; sub.textContent = msg; }
@@ -3670,6 +4052,8 @@ function loadTestPattern(kind) {
   document.querySelectorAll("#testSegmented .seg-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.test === kind);
   });
+  const dngBtn = el("builtinDngBtn");
+  if (dngBtn) dngBtn.classList.remove("active");
   const pill = el("sampleFilePill");
   if (pill) {
     pill.textContent = labels[kind] || kind;
@@ -3776,6 +4160,15 @@ function initUI() {
   document.querySelectorAll("#testSegmented .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => loadTestPattern(btn.dataset.test));
   });
+  if (el("builtinDngBtn")) {
+    el("builtinDngBtn").addEventListener("click", () => {
+      loadBuiltinDngSample().catch((err) => {
+        setStatus(`常驻 DNG 载入失败：${err.message}`, "error");
+        showToast(`常驻 DNG 载入失败：${err.message}`, "error");
+      });
+    });
+    initBuiltinDngButton();
+  }
   el("loadTest").addEventListener("click", () => {
     loadTestPattern(el("testImage").value);
   });
@@ -3817,10 +4210,15 @@ function initUI() {
   };
   el("rawWbMode").addEventListener("change", onRawOptionChange);
   el("rawHighlightMode").addEventListener("change", onRawOptionChange);
+  if (el("rawDecodeMode")) el("rawDecodeMode").addEventListener("change", onRawOptionChange);
+  if (el("cubeSourceOutput")) el("cubeSourceOutput").addEventListener("change", syncOutputConfigUI);
+  if (el("ispOutput")) el("ispOutput").addEventListener("change", syncOutputConfigUI);
+  if (el("rawExposureMode")) el("rawExposureMode").addEventListener("change", onRawOptionChange);
 
   el("cubeColorSpace").addEventListener("change", () => {
     syncCubeGammaOptions();
     state.cubeMetaEdited = true;
+    syncOutputConfigUI();
   });
   el("cubeInputGamma").addEventListener("change", () => {
     if (el("cubeInputGamma").value === "blackmagic-film") {
@@ -3828,13 +4226,35 @@ function initUI() {
     }
     syncCubeGammaOptions();
     state.cubeMetaEdited = true;
+    syncOutputConfigUI();
   });
   el("cubeColorMatrix").addEventListener("change", () => {
+    invalidateFitSeq();
     state.cubeMetaEdited = true;
     state.fitColorMatrix = null;
+    if (state.compareMode && state.compareMode.isCubeDirect) scheduleDirectCubeRefresh(80);
   });
+  if (el("cubeDirectCompareBtn")) {
+    el("cubeDirectCompareBtn").addEventListener("click", () => {
+      setCompareDirectCube().catch((err) => {
+        showToast(`原始 .cube 预览失败：${err.message}`, "error");
+      });
+    });
+  }
   el("cubeInputRange").addEventListener("change", () => {
     state.cubeMetaEdited = true;
+    // the effective input transform changed: old fits and scores are stale
+    invalidateFitSeq();
+    invalidateDirectCube();
+    invalidateEvaluation();
+    state.fitInputRange = null;
+    state.lastFitStats = null;
+    state.lastEvaluation = null;
+    state.lastEvaluationKey = null;
+    const fitRes = el("fitResult");
+    if (fitRes) { fitRes.hidden = true; fitRes.innerHTML = ""; }
+    if (el("fitMeta")) el("fitMeta").textContent = "输入范围已变更：旧拟合成绩失效，请重新拟合。";
+    if (el("exportMeta")) el("exportMeta").textContent = "输入范围已变更：旧导出成绩与评估已失效。";
     updateExportPathPreview();
   });
   if (el("exportName")) {
@@ -3857,8 +4277,11 @@ function initUI() {
   setupDropzone(el("cubeDropzone"), handleCubeFile);
 
   el("fitBtn").addEventListener("click", runFit);
-  el("exportBtn").addEventListener("click", exportJft);
-  el("exportSdBtn").addEventListener("click", exportSd);
+  el("exportBtn").addEventListener("click", () => exportJft(true));
+  el("exportSdBtn").addEventListener("click", () => exportSd(true));
+  if (el("exportUnscoredBtn")) {
+    el("exportUnscoredBtn").addEventListener("click", () => exportJft(false));
+  }
   if (el("exportAllLooksSdBtn")) {
     el("exportAllLooksSdBtn").addEventListener("click", exportAllLooksSd);
   }
@@ -4018,7 +4441,9 @@ function syncAbCornerBadges() {
   wrap.hidden = !show;
   if (!show) return;
   const refName = state.compareMode
-    ? (state.compareMode.isStock !== false ? `原厂 ${state.compareMode.name}` : state.compareMode.name)
+    ? (state.compareMode.isCubeDirect
+      ? `原始 .cube 直套 (${state.compareMode.inputSpace} · ${state.compareMode.colorMatrix})`
+      : (state.compareMode.isStock !== false ? `原厂 ${state.compareMode.name}` : state.compareMode.name))
     : "Original";
   const curName = state.editMeta?.name || "当前 LUT";
   const aEl = el("abBadgeA");
@@ -4049,12 +4474,120 @@ function syncViewButtons() {
     splitBtn.innerHTML = `左右划像<span class="sr-only"> ${legacyText}</span>`;
   }
   const swapBtn = el("swapAbBtn");
-  if (swapBtn) swapBtn.disabled = !state.compareMode;
+  if (swapBtn) swapBtn.disabled = !state.compareMode || Boolean(state.compareMode.isCubeDirect);
+}
+
+function float32ToB64(f32) {
+  const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function invalidateDirectCube() {
+  state.cubeDirectSeq += 1;
+  clearTimeout(state.cubeDirectTimer);
+  state.cubeDirectTimer = null;
+}
+
+function scheduleDirectCubeRefresh(delayMs = 120) {
+  if (!state.compareMode || !state.compareMode.isCubeDirect || !state.cubeToken) return;
+  clearTimeout(state.cubeDirectTimer);
+  state.cubeDirectTimer = setTimeout(() => {
+    setCompareDirectCube({ keepView: true, silent: true }).catch(() => { /* ignore transient */ });
+  }, delayMs);
+}
+
+async function setCompareDirectCube(options = {}) {
+  const { gl } = glState;
+  const s = state.sample;
+  if (!gl || !s || !state.cubeToken) {
+    if (!options.silent) showToast("请先载入 .cube 文件", "warning", 1800);
+    return null;
+  }
+  const seq = ++state.cubeDirectSeq;
+  const inputSpace = selectedFitInputSpace();
+  const colorMatrix = selectedFitColorMatrix();
+  const btn = el("cubeDirectCompareBtn");
+  if (btn && !options.silent) {
+    btn.disabled = true;
+    btn.textContent = "正在生成原始 .cube 预览…";
+  }
+  try {
+    const payload = {
+      cube_token: state.cubeToken,
+      input_space: inputSpace,
+      color_matrix: colorMatrix,
+      source_output: selectedSourceOutput(),
+      isp_output: selectedIspOutput(),
+      input_range: selectedFitInputRange(),
+      exposure_ev: state.exposureEv,
+      wb_gain: state.wbGain,
+      calib: state.calib,
+      // the same pixels the viewer shows: no 1024-vs-1600 resample mismatch
+      max_side: Math.max(s.width, s.height),
+    };
+    if (state.sampleToken) {
+      payload.sample_token = state.sampleToken;
+    } else {
+      payload.image_b64 = float32ToB64(s.data);
+      payload.width = s.width;
+      payload.height = s.height;
+    }
+    const res = await api("/api/cube/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (seq !== state.cubeDirectSeq) return null;
+    const w = Number(res.headers.get("X-Width")) || s.width;
+    const h = Number(res.headers.get("X-Height")) || s.height;
+    const buf = await res.arrayBuffer();
+    if (seq !== state.cubeDirectSeq) return null;
+    const floats = new Float32Array(buf);
+    gl.bindTexture(gl.TEXTURE_2D, glState.compareTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, floats);
+    glState.compareWidth = w;
+    glState.compareHeight = h;
+    glState.compareIsFloat = true;
+
+    state.compareExplicitlyCleared = false;
+    state.compareMode = {
+      id: "__cube_direct__",
+      name: `原始 ${state.cubeName || ".cube"} 直套`,
+      isStock: false,
+      isCubeDirect: true,
+      cubeToken: state.cubeToken,
+      inputSpace,
+      colorMatrix,
+    };
+    const isCompareView = state.view === 2 || state.view === 8 || state.view === 9 || state.view === 10;
+    if (!options.keepView && !isCompareView) {
+      state.view = 2;
+    }
+    syncViewButtons();
+    updateStockModeSelectionUI();
+    syncLookStripSelection();
+    syncAbCornerBadges();
+    draw();
+    if (!options.silent) {
+      showToast(`参考基准 A 已设为原始 .cube 3D 直套 (${inputSpace} · ${colorMatrix})`, "ok", 2600);
+    }
+    return state.compareMode;
+  } finally {
+    if (btn && !options.silent) {
+      btn.disabled = !state.cubeToken;
+      btn.textContent = "设为 A 对比：原始 .cube 直套";
+    }
+  }
 }
 
 function swapAB() {
-  if (!state.compareMode || !state.hw) {
-    showToast("当前无参考基准 A 可交换", "warning", 1800);
+  if (!state.compareMode || !state.hw || state.compareMode.isCubeDirect) {
+    showToast("原始 3D .cube 仅支持作为参考基准 A，无法交换到硬件编辑 B", "warning", 2000);
     return;
   }
   const prevHw = cloneHw(state.hw);
@@ -4164,6 +4697,7 @@ async function loadStockModeIntoEditor(modeId) {
     : NEUTRAL_YC.slice(3, 7);
   el("linkMat").checked = !state.hw.m1.some((v, i) => v !== state.hw.m2[i]);
   state.lookSource = "stock-edit";
+  clearCubeAssociation("原厂 Color Mode 没有源 .cube：导出将没有参考评分");
   state.lastFitStats = null;
   state.currentLookId = null;
   state.editMeta = {
@@ -4217,6 +4751,20 @@ async function loadCustomLookIntoEditor(lookId) {
     : NEUTRAL_YC.slice(3, 7);
   el("linkMat").checked = !state.hw.m1.some((v, i) => v !== state.hw.m2[i]);
   state.lookSource = detail.source || "manual";
+  clearCubeAssociation("已保存风格没有保留源 LUT 字节：导出将没有参考评分");
+  const oldCfg = detail.source_config || {};
+  if (oldCfg.isp_output && el("ispOutput")) {
+    el("ispOutput").value = oldCfg.isp_output;
+  } else if (el("ispOutput") && !oldCfg.isp_output) {
+    // looks saved before M6.5 were fitted under the legacy 709/2.4 output
+    el("ispOutput").value = "rec709-gamma24";
+    showToast("旧风格未记录输出编码，按 legacy 709/2.4 解释", "warning", 3600);
+  }
+  if (oldCfg.source_output && el("cubeSourceOutput")) {
+    el("cubeSourceOutput").value = oldCfg.source_output;
+  }
+  state.fitInputRange = oldCfg.fit_input_range || null;
+  syncOutputConfigUI();
   state.lastFitStats = detail.stats || null;
   state.currentLookId = detail.id;
   state.editMeta = {
@@ -4241,6 +4789,7 @@ async function loadCustomLookIntoEditor(lookId) {
 
 async function setCompareBaseline(modeIdOrObj, options = {}) {
   if (!modeIdOrObj) {
+    invalidateDirectCube();
     state.compareMode = null;
     state.compareExplicitlyCleared = true;
     syncViewButtons();
@@ -4326,6 +4875,14 @@ async function saveCurrentLook(name, options = {}) {
     source_cube_name: options.source_cube_name !== undefined
       ? options.source_cube_name
       : (state.cubeName || null),
+    source_cube_token: state.cubeToken || null,
+    source_config: state.cubeToken ? {
+      input_space: selectedFitInputSpace(),
+      color_matrix: selectedFitColorMatrix(),
+      source_output: selectedSourceOutput(),
+      isp_output: selectedIspOutput(),
+      fit_input_range: state.fitInputRange || null,
+    } : null,
     stats: options.stats !== undefined ? options.stats : (state.lastFitStats || null),
     color_mgmt: options.color_mgmt !== undefined
       ? options.color_mgmt
@@ -4427,7 +4984,10 @@ function renderHwThumbnailToCanvas(hw, targetCanvas) {
   gl.bindTexture(gl.TEXTURE_2D, thumbToneTex);
   gl.activeTexture(gl.TEXTURE2);
   gl.bindTexture(gl.TEXTURE_2D, glState.imageTex);
-  applyUniforms(0, hw, 1.0, 0.0);
+  // uDisplayMode = 1: Rec.709 2.4 -> sRGB 2.2, the label a default 2D canvas
+  // (always sRGB) interprets correctly.  Previously the raw P3/709 codes were
+  // written into an sRGB ImageData, which shifted every thumbnail colour.
+  applyUniforms(0, hw, 1.0, 0.0, 1);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   gl.readPixels(0, 0, thumbWidth, thumbHeight, gl.RGBA, gl.UNSIGNED_BYTE, thumbPixelBuf);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -4526,8 +5086,13 @@ function formatCustomLookTitle(look) {
   if (look.source_cube_name) parts.push(`来源: ${look.source_cube_name}`);
   else if (look.source) parts.push(`来源: ${look.source}`);
   if (look.stats && look.stats.match != null) {
-    const de = look.stats.de00_mean != null ? ` · ΔE00 ${Number(look.stats.de00_mean).toFixed(3)}` : "";
-    parts.push(`Match ${look.stats.match}%${de}`);
+    if (look.stats.kind === "protocol" && (look.stats.metrics_version || 0) >= 3) {
+      const de = look.stats.de00_mean != null
+        ? ` · ΔE00 ${Number(look.stats.de00_mean).toFixed(3)}` : "";
+      parts.push(`Match ${look.stats.match}%${de}`);
+    } else {
+      parts.push("旧评分未验证");
+    }
   }
   if (look.summary && look.summary.fp_l_issues && look.summary.fp_l_issues.length) {
     parts.push(`⚠ ${look.summary.fp_l_issues.length} 项边界`);
@@ -4692,9 +5257,13 @@ function buildLookCard(item) {
   if (isStock) {
     tagEl.className = "look-card-tag is-stock";
     tagEl.textContent = "fp L";
-  } else if (item.stats && item.stats.match != null) {
+  } else if (item.stats && item.stats.match != null
+             && item.stats.kind === "protocol" && (item.stats.metrics_version || 0) >= 3) {
     tagEl.className = "look-card-tag is-match";
     tagEl.textContent = `Match ${item.stats.match}%`;
+  } else if (item.stats && item.stats.match != null) {
+    tagEl.className = "look-card-tag is-custom";
+    tagEl.textContent = "未验证";
   } else {
     tagEl.className = "look-card-tag is-custom";
     tagEl.textContent = item.source === "jft-import" ? "JFT" : "自定义";
@@ -4925,16 +5494,22 @@ let lastHoverClient = null;
 let stageDraggingSplit = false;
 let stagePanDrag = null;
 
-function rec709CodeToLab(rCode, gCode, bCode) {
-  const r = Math.pow(clamp(rCode, 0, 1), 2.4);
-  const g = Math.pow(clamp(gCode, 0, 1), 2.4);
-  const b = Math.pow(clamp(bCode, 0, 1), 2.4);
+function outputCodeToLab(rCode, gCode, bCode, encoding = state.ispOutput || "srgb-g22") {
+  const gamma = encoding === "rec709-gamma24" ? 2.4 : 2.2;
+  const r = Math.pow(clamp(rCode, 0, 1), gamma);
+  const g = Math.pow(clamp(gCode, 0, 1), gamma);
+  const b = Math.pow(clamp(bCode, 0, 1), gamma);
   const x = (0.4123907993 * r + 0.3575843394 * g + 0.1804807884 * b) / 0.95047;
   const y = 0.2126390059 * r + 0.7151686788 * g + 0.0721923154 * b;
   const z = (0.0193308187 * r + 0.1191947798 * g + 0.9505321522 * b) / 1.08883;
   const f = (t) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
   const fx = f(x), fy = f(y), fz = f(z);
   return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+
+function rec709CodeToLab(rCode, gCode, bCode) {
+  // legacy explicit 2.4 helper kept for the compatibility path
+  return outputCodeToLab(rCode, gCode, bCode, "rec709-gamma24");
 }
 
 function rec709Rgb8ToLab(r8, g8, b8) {
@@ -5003,10 +5578,12 @@ function applyStageTransform() {
   syncSplitHandlePosition();
 }
 
-function displayRgb8ToRec709Code(r8, g8, b8, mode = state.displayMode) {
+function displayRgb8ToOutputCode(r8, g8, b8, mode = state.displayMode,
+                                encoding = state.ispOutput || "srgb-g22") {
   const r = r8 / 255;
   const g = g8 / 255;
   const b = b8 / 255;
+  const outGamma = encoding === "rec709-gamma24" ? 2.4 : 2.2;
   if (mode === "p3_22") {
     const lr = Math.pow(r, 2.2);
     const lg = Math.pow(g, 2.2);
@@ -5014,9 +5591,57 @@ function displayRgb8ToRec709Code(r8, g8, b8, mode = state.displayMode) {
     const l709r = clamp(M_P3_TO_709[0] * lr + M_P3_TO_709[1] * lg + M_P3_TO_709[2] * lb, 0, 1);
     const l709g = clamp(M_P3_TO_709[3] * lr + M_P3_TO_709[4] * lg + M_P3_TO_709[5] * lb, 0, 1);
     const l709b = clamp(M_P3_TO_709[6] * lr + M_P3_TO_709[7] * lg + M_P3_TO_709[8] * lb, 0, 1);
-    return [Math.pow(l709r, 1 / 2.4), Math.pow(l709g, 1 / 2.4), Math.pow(l709b, 1 / 2.4)];
+    return [Math.pow(l709r, 1 / outGamma), Math.pow(l709g, 1 / outGamma),
+            Math.pow(l709b, 1 / outGamma)];
   }
+  // sRGB-primaries canvas with a pure 2.2 target: a 2.2 code is passed through
+  if (encoding !== "rec709-gamma24") return [r, g, b];
   return [Math.pow(r, 2.2 / 2.4), Math.pow(g, 2.2 / 2.4), Math.pow(b, 2.2 / 2.4)];
+}
+
+// compatibility name used by older call sites
+function displayRgb8ToRec709Code(r8, g8, b8, mode = state.displayMode) {
+  return displayRgb8ToOutputCode(r8, g8, b8, mode);
+}
+
+function ensurePickTarget(width, height) {
+  const { gl, pickTex, pickFbo } = glState;
+  if (!gl || !pickTex || !pickFbo || !glState.floatPickAvailable) return false;
+  if (glState.pickWidth !== width || glState.pickHeight !== height) {
+    gl.bindTexture(gl.TEXTURE_2D, pickTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, height, 0, gl.RGBA, gl.FLOAT, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pickFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, pickTex, 0);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      glState.floatPickAvailable = false;
+      return false;
+    }
+    glState.pickWidth = width;
+    glState.pickHeight = height;
+  }
+  return true;
+}
+
+function readPreDisplayPixel(gx, gy) {
+  const { gl, canvas, pickFbo } = glState;
+  if (!ensurePickTarget(canvas.width, canvas.height)) return null;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, pickFbo);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, glState.imageTex);
+  gl.activeTexture(gl.TEXTURE1);
+  gl.bindTexture(gl.TEXTURE_2D, glState.toneTex);
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, glState.compareTex);
+  applyUniforms(state.view, null, null, state.compareMode ? 1.0 : 0.0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const out = new Float32Array(4);
+  gl.readPixels(gx, gy, 1, 1, gl.RGBA, gl.FLOAT, out);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  if (!Number.isFinite(out[0]) || !Number.isFinite(out[1]) || !Number.isFinite(out[2])) return null;
+  return [out[0], out[1], out[2]];
 }
 
 function refreshPixelReadout(clientPos = lastHoverClient) {
@@ -5042,17 +5667,31 @@ function refreshPixelReadout(clientPos = lastHoverClient) {
   const iy = clamp(Math.floor(ny * canvas.height), 0, canvas.height - 1);
   const gx = ix;
   const gy = canvas.height - 1 - iy;
-  const px = new Uint8Array(4);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.readPixels(gx, gy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
   const isDebugView = state.view >= 3 && state.view <= 7;
-  const [rc, gc, bc] = isDebugView
-    ? [px[0] / 255, px[1] / 255, px[2] / 255]
-    : displayRgb8ToRec709Code(px[0], px[1], px[2], state.displayMode);
+  // read the pre-display float result first: it is already Rec.709 2.4 and does
+  // not need an inverse transfer.  Fall back to the displayed RGBA8 only when
+  // the float attachment/read-back is unavailable, and say so.
+  let picked = readPreDisplayPixel(gx, gy);
+  let precision = "float";
+  let rc, gc, bc;
+  if (picked) {
+    [rc, gc, bc] = isDebugView
+      ? [clamp(picked[0], 0, 1), clamp(picked[1], 0, 1), clamp(picked[2], 0, 1)]
+      : [clamp(picked[0], 0, 1), clamp(picked[1], 0, 1), clamp(picked[2], 0, 1)];
+  } else {
+    precision = "8bit";
+    const px = new Uint8Array(4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.readPixels(gx, gy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    [rc, gc, bc] = isDebugView
+      ? [px[0] / 255, px[1] / 255, px[2] / 255]
+      : displayRgb8ToOutputCode(px[0], px[1], px[2], state.displayMode,
+                               state.ispOutput || "srgb-g22");
+  }
   const r8 = clamp(Math.round(rc * 255), 0, 255);
   const g8 = clamp(Math.round(gc * 255), 0, 255);
   const b8 = clamp(Math.round(bc * 255), 0, 255);
-  const [L, a, b] = rec709CodeToLab(rc, gc, bc);
+  const [L, a, b] = outputCodeToLab(rc, gc, bc, state.ispOutput || "srgb-g22");
 
   el("prSwatch").style.background = `rgb(${r8}, ${g8}, ${b8})`;
   if (isDualCompareView()) {
@@ -5067,7 +5706,9 @@ function refreshPixelReadout(clientPos = lastHoverClient) {
     el("prCoords").textContent = `(${ix}, ${iy})`;
   }
   el("prRgb").textContent = `RGB ${r8}, ${g8}, ${b8}`;
-  el("prLab").textContent = `Lab ${L.toFixed(1)}, ${a >= 0 ? "+" : ""}${a.toFixed(1)}, ${b >= 0 ? "+" : ""}${b.toFixed(1)}`;
+  el("prLab").textContent =
+    `Lab ${L.toFixed(1)}, ${a >= 0 ? "+" : ""}${a.toFixed(1)}, ${b >= 0 ? "+" : ""}${b.toFixed(1)}` +
+    (precision === "8bit" ? " · 8-bit 回退" : "");
   box.hidden = false;
 }
 
@@ -5304,6 +5945,7 @@ const ready = (async () => {
   initUI();
   loadTestPattern("stress");
   syncAll();
+  syncOutputConfigUI();
   setStatus("就绪");
   const health = await api("/api/health").then((r) => r.json()).catch(() => null);
   if (health) state.firmware = health.native_controls.available;
@@ -5368,10 +6010,37 @@ window.__sigma = {
   getView() { return state.view; },
   setDisplayMode(mode) { return setDisplayMode(mode); },
   getDisplayMode() { return state.displayMode; },
+  setIspOutput(enc) {
+    if (!["srgb-g22", "rec709-gamma24"].includes(enc)) throw new Error("bad encoding");
+    state.ispOutput = enc;
+    if (el("ispOutput")) el("ispOutput").value = enc;
+    syncOutputConfigUI();
+    return state.ispOutput;
+  },
+  getIspOutput() { return state.ispOutput; },
+  setSourceOutput(enc) {
+    state.sourceOutput = enc;
+    if (el("cubeSourceOutput")) el("cubeSourceOutput").value = enc;
+    syncOutputConfigUI();
+    return state.sourceOutput;
+  },
+  getFitStats() { return state.lastFitStats; },
+  getTransformFingerprint() { return currentTransformFingerprint(); },
+  getDisplayModeInfo() {
+    return {
+      requested: state.requestedDisplayMode,
+      effective: state.effectiveDisplayMode,
+      canvasColorSpace: state.canvasColorSpace,
+      floatPick: Boolean(glState.floatPickAvailable),
+      activeButton: (document.querySelector("#viewerCsSeg .seg-btn.active") || {}).dataset?.display || null,
+    };
+  },
+  getEvaluation() { return state.lastEvaluation; },
   setSplit(v) { state.split = clamp(Number(v), 0.02, 0.98); syncSplitHandlePosition(); draw(); },
   swapAB() { swapAB(); },
   async loadStockMode(id) { await ready; return loadStockModeIntoEditor(id); },
   async setCompareMode(id, opts) { await ready; return setCompareBaseline(id, opts); },
+  async setCompareDirectCube(opts) { await ready; return setCompareDirectCube(opts); },
   getCompareMode() {
     if (!state.compareMode) return null;
     return {

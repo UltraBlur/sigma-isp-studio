@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -164,6 +165,29 @@ def _summarize_hw(hw_int: dict) -> dict:
     }
 
 
+def get_sources_dir(root: Path | None = None) -> Path:
+    """Private store for retained source cubes (never included in exported ZIPs)."""
+    return (root or get_looks_dir()) / "sources"
+
+
+def _source_path(sha256: str, root: Path | None = None) -> Path:
+    return get_sources_dir(root) / f"{sha256[:16]}.cube"
+
+
+def get_source_cube(record: dict, root: Path | None = None) -> bytes | None:
+    """Return the retained source cube bytes for a saved look, if still present."""
+    sha = record.get("source_cube_sha256")
+    if not sha:
+        return None
+    path = _source_path(str(sha), root)
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != sha:
+        return None
+    return data
+
+
 def _summarize_record(record: dict) -> dict:
     hw_int, _ = normalize_hw_json(record["hw"])
     return {
@@ -175,7 +199,11 @@ def _summarize_record(record: dict) -> dict:
         "source_cube_name": record.get("source_cube_name"),
         "stats": record.get("stats"),
         "color_mgmt": record.get("color_mgmt"),
-        "summary": _summarize_hw(hw_int),
+        "source_cube_sha256": record.get("source_cube_sha256"),
+        "source_cube_file": record.get("source_cube_file"),
+        "source_config": record.get("source_config"),
+        "summary": {**_summarize_hw(hw_int),
+                    "has_source": bool(record.get("source_cube_sha256"))},
     }
 
 
@@ -274,6 +302,8 @@ def save_look(
     source_cube_name: str | None = None,
     stats: dict | None = None,
     color_mgmt: dict | None = None,
+    source_cube: bytes | None = None,
+    source_config: dict | None = None,
     directory: Path | None = None,
 ) -> dict:
     """Validate and atomically persist a look JSON file (create or overwrite by ``look_id``)."""
@@ -288,6 +318,7 @@ def save_look(
     )
     stats_clean = _clean_optional_dict(stats, "stats")
     color_mgmt_clean = _clean_optional_dict(color_mgmt, "color_mgmt")
+    source_config_clean = _clean_optional_dict(source_config, "source_config")
 
     now = _utc_now()
     if look_id is not None:
@@ -317,6 +348,26 @@ def save_look(
         "color_mgmt": color_mgmt_clean,
         "hw": hw_json,
     }
+    if source_cube is not None:
+        sha = hashlib.sha256(source_cube).hexdigest()
+        store = _source_path(sha, root)
+        store.parent.mkdir(parents=True, exist_ok=True)
+        tmp = store.with_suffix(".tmp")
+        tmp.write_bytes(source_cube)
+        tmp.replace(store)
+        record["source_cube_sha256"] = sha
+        record["source_cube_file"] = f"sources/{sha[:16]}.cube"
+    elif target.is_file():
+        # keep an existing retained source when the caller does not resend it
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8"))
+            for key in ("source_cube_sha256", "source_cube_file"):
+                if existing.get(key):
+                    record[key] = existing[key]
+        except (OSError, ValueError):
+            pass
+    if source_config_clean is not None or isinstance(color_mgmt_clean, dict):
+        record["source_config"] = source_config_clean or color_mgmt_clean
     _atomic_write_json(target, record)
     return record
 

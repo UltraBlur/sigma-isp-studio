@@ -50,8 +50,12 @@ class Cube:
     lut3d: np.ndarray | None                 # (N, N, N, 3), indexed [b, g, r]
     domain_min: np.ndarray = field(default_factory=lambda: np.zeros(3))
     domain_max: np.ndarray = field(default_factory=lambda: np.ones(3))
-    input_range_1d: tuple = (0.0, 1.0)
-    input_range_3d: tuple = (0.0, 1.0)
+    #: per-channel lookup range, ``(2, 3)``: row 0 = minimum, row 1 = maximum.
+    #: ``DOMAIN_*`` is per channel; only ``LUT_*_INPUT_RANGE`` is a scalar pair.
+    range_1d: np.ndarray = field(default_factory=lambda: np.array([[0., 0., 0.],
+                                                                  [1., 1., 1.]]))
+    range_3d: np.ndarray = field(default_factory=lambda: np.array([[0., 0., 0.],
+                                                                  [1., 1., 1.]]))
     metadata: dict = field(default_factory=dict)
     source_sha256: str = ""
     path: str = ""
@@ -125,10 +129,45 @@ class Cube:
         domain_max = np.array([float(v) for v in headers.get("DOMAIN_MAX", ["1", "1", "1"])])
         if domain_min.shape != (3,) or domain_max.shape != (3,):
             raise ValueError("DOMAIN_MIN/MAX need three numbers")
+        if not np.isfinite(domain_min).all() or not np.isfinite(domain_max).all():
+            raise ValueError("non-finite domain")
         if np.any(domain_max <= domain_min):
             raise ValueError("DOMAIN_MAX must exceed DOMAIN_MIN")
-        r1d = tuple(float(v) for v in headers.get("LUT_1D_INPUT_RANGE", [domain_min[0], domain_max[0]]))
-        r3d = tuple(float(v) for v in headers.get("LUT_3D_INPUT_RANGE", [domain_min[0], domain_max[0]]))
+
+        # The upstream reader's mutual-exclusion rules, enforced here too: a
+        # combined shaper+3D table has no per-channel DOMAIN form, and a file
+        # may not mix the two declarations.
+        r1_raw = headers.get("LUT_1D_INPUT_RANGE")
+        r3_raw = headers.get("LUT_3D_INPUT_RANGE")
+        has_domain = ("DOMAIN_MIN" in headers) or ("DOMAIN_MAX" in headers)
+        if lut1d is not None and lut3d is not None and has_domain:
+            raise ValueError("combined 1D+3D requires LUT_1D_INPUT_RANGE/LUT_3D_INPUT_RANGE, "
+                             "not DOMAIN_MIN/MAX")
+        if has_domain and (r1_raw or r3_raw):
+            raise ValueError("DOMAIN_MIN/MAX and LUT_*_INPUT_RANGE cannot be mixed")
+        if r1_raw and lut1d is None:
+            raise ValueError("LUT_1D_INPUT_RANGE without LUT_1D_SIZE")
+        if r3_raw and lut3d is None:
+            raise ValueError("LUT_3D_INPUT_RANGE without LUT_3D_SIZE")
+
+        def _range(raw):
+            """``(2, 3)`` lookup range: per-channel DOMAIN, or a scalar INPUT_RANGE."""
+            if raw is None:
+                return np.stack([domain_min.copy(), domain_max.copy()])
+            if len(raw) != 2:
+                raise ValueError("LUT_*_INPUT_RANGE needs two numbers")
+            low = float(raw[0])
+            high = float(raw[1])
+            return np.array([[low] * 3, [high] * 3], np.float64)
+
+        range_1d = _range(r1_raw)
+        range_3d = _range(r3_raw)
+        for name, span in (("1D", range_1d), ("3D", range_3d)):
+            if not np.isfinite(span).all():
+                raise ValueError(f"non-finite {name} input range")
+            if np.any(span[1] <= span[0]):
+                raise ValueError(f"the {name} input range maximum must exceed the minimum "
+                                 "in every channel")
 
         meta = {}
         for name, parts in metadata.items():
@@ -142,7 +181,7 @@ class Cube:
                 meta[name] = parts[0]
         return cls(title=headers.get("TITLE", [""])[0], lut1d=lut1d, lut3d=lut3d,
                    domain_min=domain_min, domain_max=domain_max,
-                   input_range_1d=r1d, input_range_3d=r3d, metadata=meta,
+                   range_1d=range_1d, range_3d=range_3d, metadata=meta,
                    source_sha256=hashlib.sha256(source).hexdigest(), path=path)
 
     # -- queries --------------------------------------------------------
@@ -158,18 +197,35 @@ class Cube:
     def shaper(self) -> bool:
         return self.lut1d is not None and self.lut3d is not None
 
+    @staticmethod
+    def _uniform_pair(span: np.ndarray, name: str) -> tuple[float, float]:
+        if not np.allclose(span[0], span[0][0]) or not np.allclose(span[1], span[1][0]):
+            raise ValueError(
+                f"the {name} input range is per-channel and cannot be read as one pair; "
+                f"use cube.range_{name.lower()}")
+        return (float(span[0][0]), float(span[1][0]))
+
+    @property
+    def input_range_1d(self) -> tuple[float, float]:
+        """The 1D lookup range when it is the same on all three channels."""
+        return self._uniform_pair(self.range_1d, "1D")
+
+    @property
+    def input_range_3d(self) -> tuple[float, float]:
+        """The 3D lookup range when it is the same on all three channels."""
+        return self._uniform_pair(self.range_3d, "3D")
+
     def summary(self) -> dict:
         return dict(title=self.title, path=self.path, sha256=self.source_sha256,
                     size1d=self.size1d, size3d=self.size3d, shaper=self.shaper,
                     domain_min=self.domain_min.tolist(), domain_max=self.domain_max.tolist(),
-                    input_range_1d=list(self.input_range_1d),
-                    input_range_3d=list(self.input_range_3d),
+                    range_1d=self.range_1d.tolist(), range_3d=self.range_3d.tolist(),
                     metadata=self.metadata)
 
     # -- evaluation -----------------------------------------------------
     def _interp1d(self, rgb: np.ndarray) -> np.ndarray:
         n = self.size1d
-        lo, hi = self.input_range_1d
+        lo, hi = self.range_1d                   # per channel, broadcast over (..., 3)
         t = np.clip((rgb - lo) / (hi - lo) * (n - 1), 0.0, n - 1)
         i = np.minimum(np.floor(t).astype(np.int64), n - 2)
         f = t - i
@@ -182,7 +238,7 @@ class Cube:
     def _interp3d(self, rgb: np.ndarray) -> np.ndarray:
         """Tetrahedral interpolation (the highest-accuracy .cube evaluation)."""
         n = self.size3d
-        lo, hi = self.input_range_3d
+        lo, hi = self.range_3d                   # per channel, broadcast over (..., 3)
         t = np.clip((rgb - lo) / (hi - lo) * (n - 1), 0.0, n - 1)
         i = np.minimum(np.floor(t).astype(np.int64), n - 2)
         f = t - i
@@ -218,6 +274,59 @@ class Cube:
         for condition, candidate in cases:
             out = np.where(condition, candidate, out)
         return out
+
+    def to_text(self) -> str:
+        """Serialise the cube, preserving 1D/3D structure, ranges and DOMAIN."""
+        lines = []
+        if self.title:
+            lines.append(f'TITLE "{self.title}"')
+        for key, value in (self.metadata or {}).items():
+            if value in (None, "unset"):
+                continue
+            tag = {"input_space": "FPSUP_INPUT_COLOR_SPACE",
+                   "input_gamma": "FPSUP_INPUT_GAMMA",
+                   "output_space": "FPSUP_OUTPUT_COLOR_SPACE",
+                   "output_gamma": "FPSUP_OUTPUT_GAMMA",
+                   "color_matrix": "FPSUP_COLOR_MATRIX",
+                   "input_range": "FPSUP_INPUT_RANGE"}.get(key)
+            if tag:
+                lines.append(f"# {tag} {value}")
+        # The upstream parser forbids mixing DOMAIN_* with LUT_*_INPUT_RANGE, and
+        # a combined 1D+3D table may only use the scalar INPUT_RANGE form.
+        #  * DOMAIN is per channel: it is the only form that can carry an
+        #    asymmetric range, so a single table always writes DOMAIN.
+        #  * A shaper+3D table writes the two scalar INPUT_RANGE headers, which
+        #    requires a range that is the same on all three channels.
+        combined = self.lut1d is not None and self.lut3d is not None
+        if combined:
+            for name, span in (("LUT_1D_INPUT_RANGE", self.range_1d),
+                               ("LUT_3D_INPUT_RANGE", self.range_3d)):
+                if (not np.allclose(span[0], span[0][0])
+                        or not np.allclose(span[1], span[1][0])):
+                    raise ValueError(
+                        f"cannot serialise a per-channel {name.replace('LUT_', '')} for a "
+                        "combined 1D+3D table: the .cube format only allows a scalar pair")
+        else:
+            span = self.range_1d if self.lut3d is None else self.range_3d
+            lines.append("DOMAIN_MIN " + " ".join(f"{v:g}" for v in span[0]))
+            lines.append("DOMAIN_MAX " + " ".join(f"{v:g}" for v in span[1]))
+        if self.lut1d is not None:
+            if combined:
+                lines.append("LUT_1D_INPUT_RANGE " +
+                             " ".join(f"{v:g}" for v in self.range_1d[:, 0]))
+            lines.append(f"LUT_1D_SIZE {self.size1d}")
+            for row in self.lut1d:
+                lines.append(" ".join(f"{v:.8f}" for v in row))
+        if self.lut3d is not None:
+            if combined:
+                lines.append("LUT_3D_INPUT_RANGE " +
+                             " ".join(f"{v:g}" for v in self.range_3d[:, 0]))
+            lines.append(f"LUT_3D_SIZE {self.size3d}")
+            for b in range(self.size3d):
+                for g in range(self.size3d):
+                    for r in range(self.size3d):
+                        lines.append(" ".join(f"{v:.8f}" for v in self.lut3d[b, g, r]))
+        return "\n".join(lines) + "\n"
 
     def apply(self, rgb) -> np.ndarray:
         """Evaluate the cube on code values (1D shaper first, then the 3D table)."""
@@ -300,11 +409,24 @@ def diagnose(cube: Cube) -> list[Diagnostic]:
                                   f"{100 * outside:.1f}% of the rendered patches leave 0..1",
                                   "the camera clips at the gamut edge; expect hue/saturation loss there"))
 
-    if cube.metadata.get("output_space", "rec709") != "rec709" or \
-            cube.metadata.get("output_gamma", "gamma24") != "gamma24":
+    from . import colorspace
+    out_space = cube.metadata.get("output_space")
+    out_gamma = cube.metadata.get("output_gamma")
+    studio_spaces = set(colorspace.FPSUP_GAMUTS)
+    studio_gammas = set(colorspace.FPSUP_CURVES) | {"gamma22"}
+    if (out_space is not None and out_space not in studio_spaces) or \
+            (out_gamma is not None and out_gamma not in studio_gammas):
         out.append(Diagnostic("OUTPUT_SPACE", "error",
-                              "FPSUP_* metadata declares a non Rec.709 / Gamma 2.4 output",
-                              "the camera's LUT path is Rec.709 / Gamma 2.4; re-export or drop the metadata"))
+                              f"unsupported FPSUP output declaration "
+                              f"{out_space or 'default'}/{out_gamma or 'default'}",
+                              "use a declared output the Studio can decode, or drop the tags"))
+    elif (out_space not in (None, "unset", "rec709")
+          or out_gamma not in (None, "unset", "gamma24")):
+        out.append(Diagnostic("STUDIO_OUTPUT", "info",
+                              f"Studio output declaration {out_space}/{out_gamma}",
+                              "readable by the Studio; the camera's own author settings "
+                              "only accept Rec.709 / Gamma 2.4, so a camera auto-rebuild "
+                              "package is not equivalent"))
     if cube.metadata.get("input_space") and cube.metadata["input_space"] not in ("rec709", "srgb"):
         out.append(Diagnostic("INPUT_SPACE", "info",
                               f"author declares input {cube.metadata['input_space']}",
@@ -325,6 +447,163 @@ def patch_delta(cube: Cube) -> float:
 def _safe_cube_title(title: str) -> str:
     cleaned = "".join(ch for ch in (title or "") if ord(ch) >= 32 and ch != '"').strip()
     return cleaned[:63] or "studio"
+
+
+def fp_policy(cube_bytes: bytes, *, color: int = 0) -> dict:
+    """What the camera's ``lib_fp`` says about these exact bytes.
+
+    Mirrors ``native/import.c imp_author`` + ``library4.c lib_fp`` through the
+    upstream ``fp_range`` module: only a *plain* 0..1 3D file with the range
+    setting at ``fp`` is re-read over the gamma's fp latitude; a file with its
+    own range or a 1D stage is read as written.
+    """
+    from . import upstream
+
+    fr = upstream.fp_range()
+    word = fr.head_word(cube_bytes)
+    applies = bool(fr.fp(word, int(color)))
+    if applies:
+        reason = ("fp latitude: this plain 0..1 3D cube is read over the gamma's "
+                  "fp input range")
+    elif fr.unit(word):
+        reason = "the file declares the 0-1 input range; it is read as written"
+    else:
+        reason = ("the camera reads this file as written (its own input range or 1D "
+                  "stage, or no fp range setting)")
+    return dict(word=int(word), applies=applies, plain=bool(word & fr.PLAIN),
+                unit=bool(fr.unit(word)), known=bool(word & fr.KNOWN), reason=reason)
+
+
+def fp_applies(cube_bytes: bytes, *, color: int = 0) -> bool:
+    return bool(fp_policy(cube_bytes, color=color)["applies"])
+
+
+def _plain_3d(cube: "Cube") -> bool:
+    """The structural half of ``fp_range.plain_text``: a plain 0..1 3D table."""
+    if cube.lut3d is None or cube.lut1d is not None:
+        return False
+    return (np.allclose(cube.range_3d[0], 0.0) and np.allclose(cube.range_3d[1], 1.0)
+            and np.allclose(cube.domain_min, 0.0) and np.allclose(cube.domain_max, 1.0))
+
+
+def effective_input_cube(cube: "Cube", *, input_range: str = "unit",
+                         gamma_key: str | None = None) -> tuple["Cube", dict]:
+    """The copy the camera evaluates when fp latitude is on — never the shipped file.
+
+    Returns ``(cube_for_evaluation, info)``.  ``info["applied"]`` is False (and
+    the very same cube is returned) when the range setting is ``unit``, when the
+    gamma has no fp range node, or when the file is not a plain 0..1 3D cube
+    (its own non-unit range or a 1D shaper is read as written).
+    """
+    if input_range != "fp":
+        return cube, dict(applied=False, input_range="unit", gamma_key=None,
+                          reason="input range 0-1 as written")
+    if gamma_key is None:
+        return cube, dict(applied=False, input_range="unit", gamma_key=None,
+                          reason="this input gamma has no fp range node")
+    if not _plain_3d(cube):
+        return cube, dict(applied=False, input_range="unit", gamma_key=gamma_key,
+                          reason=("the file carries its own input range or 1D stage; "
+                                  "the camera reads it as written"))
+    from . import upstream
+
+    fr = upstream.fp_range()
+    node = fr.NODE.get(gamma_key)
+    if node is None:
+        return cube, dict(applied=False, input_range="unit", gamma_key=gamma_key,
+                          reason=f"no fp range for {gamma_key}")
+    if gamma_key == "linear":
+        shaper = np.asarray(fr.shaper_values(), np.float64)
+        lut1d = np.repeat(shaper[:, None], 3, axis=1)
+        out = Cube(title=cube.title, lut1d=lut1d, lut3d=cube.lut3d,
+                   domain_min=np.zeros(3), domain_max=np.ones(3),
+                   range_1d=np.array([[0.0] * 3, [16.0] * 3]), range_3d=np.stack(
+                       [np.zeros(3), np.ones(3)]),
+                   metadata=dict(cube.metadata), path=cube.path)
+        return out, dict(applied=True, input_range="fp", gamma_key=gamma_key,
+                         shaper=True, range=[0.0, 16.0],
+                         reason=(f"fp latitude + {gamma_key}: the upstream {fr.SHAPER_N}-point "
+                                 "shaper maps linear 0..16 onto the Gamma 2.4 grid"))
+    lo, hi = fr.ENDS[node]
+    out = Cube(title=cube.title, lut1d=None, lut3d=cube.lut3d,
+               domain_min=np.zeros(3), domain_max=np.ones(3),
+               range_1d=np.stack([np.zeros(3), np.ones(3)]),
+               range_3d=np.array([[lo] * 3, [hi] * 3]),
+               metadata=dict(cube.metadata), path=cube.path)
+    return out, dict(applied=True, input_range="fp", gamma_key=gamma_key, shaper=False,
+                     range=[float(lo), float(hi)],
+                     reason=(f"fp latitude + {gamma_key}: the plain 0..1 table is read "
+                             f"over {lo:.7f}..{hi:.7f}"))
+
+
+def bake_output_encoding(cube, source_output: str, target_output: str, *,
+                         size: int | None = None, error_budget: float = 8e-4):
+    """Return a resampled cube whose output codes are baked to ``target_output``.
+
+    A camera may regenerate its own cache from the companion ``.cube``, so an
+    export that re-encodes the JFT target must ship a cube in the *same* output
+    encoding.  The conversion is applied once, after the full source pipeline
+    (1D shaper + 3D table), by resampling that pipeline onto a fresh 3D grid:
+
+    * the input domain is the LUT's overall input range (1D range when a shaper
+      exists), so a non-unit ``LUT_3D_INPUT_RANGE`` / ``DOMAIN`` survives;
+    * a pure 1D LUT is resampled to 3D instead of being returned unchanged;
+    * the resampling error is measured against the converted source on dense
+      probes; above ``error_budget`` the grid is refined (up to 129) or the
+      function raises, refusing an inexact export.
+    """
+    from . import colorspace
+
+    if cube is None or source_output == target_output:
+        return None
+    if cube.lut1d is None and cube.lut3d is None:
+        return None
+    # a shaper+3D cube is looked up at the 1D range; a single table at its own
+    span = cube.range_1d if cube.lut1d is not None else cube.range_3d
+    lo, hi = span[0].copy(), span[1].copy()
+    if not np.isfinite(span).all() or np.any(hi <= lo):
+        raise ValueError("cannot bake a cube with an invalid input range")
+    if size is None:
+        base = max(17, cube.size3d)
+        size = base if (cube.size3d and not cube.shaper) else 65
+    rng = np.random.default_rng(20261213)
+    # probes follow each channel's own range: DOMAIN_MAX 1 2 4 means the blue
+    # axis ends at 4, not that every channel stops at 1
+    ramp = np.stack([np.linspace(lo[c], hi[c], 257) for c in range(3)], axis=-1)
+    probes = np.concatenate([
+        ramp,
+        rng.uniform(lo, hi, (1024, 3)),
+        lo[None, :], hi[None, :],
+    ])
+    expected = colorspace.convert_output_code(cube.apply(probes), source_output, target_output)
+    while True:
+        # grid dimensions are (b, g, r): red varies fastest, as the table does
+        axes = [np.linspace(lo[c], hi[c], int(size)) for c in (2, 1, 0)]
+        b, g, r = np.meshgrid(*axes, indexing="ij")
+        nodes = np.stack([r, g, b], axis=-1).reshape(-1, 3)
+        converted = colorspace.convert_output_code(cube.apply(nodes), source_output, target_output)
+        out = Cube(title=cube.title, lut1d=None,
+                   lut3d=converted.reshape(int(size), int(size), int(size), 3),
+                   domain_min=lo.copy(), domain_max=hi.copy(),
+                   range_1d=np.stack([lo, hi]), range_3d=np.stack([lo, hi]),
+                   metadata=dict(cube.metadata), path=cube.path)
+        err = float(np.abs(out.apply(probes) - expected).max())
+        if err <= error_budget:
+            break
+        if int(size) >= 129:
+            raise ValueError(
+                f"output re-encoding needs more than 129 nodes (max error {err:.2e} > "
+                f"{error_budget:.1e}); refusing an inexact export")
+        size = min(129, int(size) * 2)
+    tags = {"srgb-g22": ("srgb", "gamma22"),
+            "rec709-gamma24": ("rec709", "gamma24"),
+            "srgb": ("srgb", "srgb")}
+    space, gamma = tags[target_output]
+    out.metadata["output_space"] = space
+    out.metadata["output_gamma"] = gamma
+    out.metadata["resample_error"] = round(err, 8)
+    out.metadata["resample_budget"] = float(error_budget)
+    return out
 
 
 def ensure_fpsup_comments(

@@ -26,9 +26,13 @@
     </div>
   </div>
   <div class="header-toggles">
-    <div class="segmented viewer-cs-seg seg-2" id="viewerCsSeg" role="group" aria-label="Viewer 色彩空间">
-      <button type="button" class="seg-btn active" data-display="srgb22" title="Rec.709 2.4 → sRGB (EOTF 2.2)">sRGB (2.2)</button>
-      <button type="button" class="seg-btn" data-display="p3_22" title="Rec.709 2.4 → Display P3 (EOTF 2.2)">P3 (2.2)</button>
+    <div class="viewer-cs">
+      <span class="viewer-cs-label">画布色彩空间</span>
+      <div class="segmented viewer-cs-seg seg-2" id="viewerCsSeg" role="group" aria-label="Viewer 色彩空间">
+        <button type="button" class="seg-btn active" data-display="srgb22" title="sRGB 原色画布，目标 Gamma 2.2">sRGB (2.2)</button>
+        <button type="button" class="seg-btn" data-display="p3_22" title="Display P3 画布，目标 Gamma 2.2">P3 (2.2)</button>
+      </div>
+      <span class="viewer-target-label" id="viewerTargetLabel">目标 Gamma 2.2</span>
     </div>
     <button type="button" id="toggleLookStripBtn" class="scopes-header-btn active" aria-expanded="true" title="折叠或展开顶部 Look 实时画廊">风格画廊 ▾</button>
     <button type="button" id="toggleScopesBtn" class="scopes-header-btn active" aria-expanded="true" title="折叠或展开底部示波器">示波器 ▾</button>
@@ -82,6 +86,7 @@
           <button type="button" class="seg-btn" data-test="ramp">色轮</button>
           <button type="button" class="seg-btn" data-test="ramp2">灰阶</button>
         </div>
+        <button type="button" id="builtinDngBtn" class="btn-secondary btn-block builtin-dng-btn" hidden title="载入本地常驻实拍 DNG 测试图">常驻 DNG 测试图</button>
         <!-- 兼容旧选择器和 E2E 调用的隐藏联动控件 -->
         <select id="testImage" hidden aria-hidden="true">
           <option value="stress">综合压力测试图</option>
@@ -137,6 +142,23 @@
                 <option value="clip">Clip</option>
                 <option value="blend">Blend</option>
                 <option value="rebuild">Rebuild</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rawDecodeMode">解码路径</label>
+              <select id="rawDecodeMode" disabled>
+                <option value="auto">Auto（保持兼容）</option>
+                <option value="color-managed">Color-managed（sRGB→cam_std）</option>
+                <option value="native">Native（无相机矩阵）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rawExposureMode">曝光策略</label>
+              <select id="rawExposureMode" disabled>
+                <option value="auto">Auto（优先缩略图）</option>
+                <option value="thumb">内嵌预览对齐</option>
+                <option value="baseline">DNG BaselineExposure</option>
+                <option value="none">不补偿</option>
               </select>
             </div>
           </div>
@@ -251,14 +273,70 @@
               </select>
             </div>
           </div>
+          <div class="field-row">
+            <div class="field">
+              <div class="field-head">
+                <label for="cubeSourceOutput">源 LUT 输出</label>
+                <span class="help-tip" tabindex="0" data-tip="LUT 作者预期的输出编码。未声明时按项目默认 srgb-g22 解释并标注；明确为 709/2.4 的源须选 rec709-gamma24。">?</span>
+              </div>
+              <select id="cubeSourceOutput">
+                <option value="srgb-g22" selected>srgb-g22（纯 2.2）</option>
+                <option value="rec709-gamma24">rec709-gamma24（旧 709/2.4）</option>
+                <option value="srgb">srgb（标准分段）</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="field-head">
+                <label for="ispOutput">拟合输出</label>
+                <span class="help-tip" tabindex="0" data-tip="ISP 链返回的码值如何解释。新建任务默认 srgb-g22（sRGB 原色、D65、纯 Gamma 2.2）；旧 709/2.4 仅作兼容重放。">?</span>
+              </div>
+              <select id="ispOutput">
+                <option value="srgb-g22" selected>srgb-g22（项目默认）</option>
+                <option value="rec709-gamma24">rec709-gamma24（兼容 2.4）</option>
+              </select>
+            </div>
+          </div>
         </div>
 
         <div id="diag"></div>
+
+        <div class="field-row">
+          <div class="field">
+            <div class="field-head">
+              <label for="fitProfile">采样模式</label>
+              <span class="help-tip" tabindex="0" data-tip="legacy：旧 chart+dense 训练集（可复现基线）。balanced：多分布通用训练（曝光/高光/灰轴/色卡/肤色/色域边界），不需要当前照片。adaptive：balanced + 当前选中照片的真实分布；需先载入一张样图。">?</span>
+            </div>
+            <select id="fitProfile">
+              <option value="legacy" selected>legacy（旧基线）</option>
+              <option value="balanced">balanced（多分布）</option>
+              <option value="adaptive">adaptive（当前样图）</option>
+            </select>
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="fitSeed">随机种子</label>
+              <span class="help-tip" tabindex="0" data-tip="固定种子使 Sobol/分层采样可复现；留空使用默认 302。">?</span>
+            </div>
+            <input type="number" id="fitSeed" class="text-input" value="302" min="0" step="1">
+          </div>
+          <div class="field">
+            <div class="field-head">
+              <label for="fitObjective">目标函数</label>
+              <span class="help-tip" tabindex="0" data-tip="auto：legacy 用 v1，balanced/adaptive 用 v2。v2 为加权 base + CVaR 尾部 + 灰轴/肤色项，与 bench_accuracy 使用同一配置解析。">?</span>
+            </div>
+            <select id="fitObjective">
+              <option value="auto" selected>auto（随模式）</option>
+              <option value="v1">v1（历史加权 ΔE00）</option>
+              <option value="v2">v2（base+CVaR+灰轴+肤色）</option>
+            </select>
+          </div>
+        </div>
 
         <button type="button" id="fitBtn" class="btn-primary btn-block" disabled>
           <span class="btn-spinner" aria-hidden="true"></span>
           <span class="btn-label">高精度拟合 → .JFT</span>
         </button>
+        <button type="button" id="cubeDirectCompareBtn" class="btn-secondary btn-block" disabled title="将当前 .cube 按所选输入色域/曲线/Color Matrix 直接 3D 查表的结果设为对比基准 A，直观对比 3D LUT 原效与机内 ISP 拟合效果">设为 A 对比：原始 .cube 直套</button>
         <div class="fit-result" id="fitResult" hidden></div>
         <button type="button" id="fitSaveLookBtn" class="btn-secondary btn-block fit-save-btn" hidden>★ 保存到我的风格库</button>
         <p class="meta" id="fitMeta"></p>
@@ -286,14 +364,16 @@
         </div>
 
         <div class="path-preview" id="exportPathPreview">
-          <div><code>fpSup/LUT/studio.cube</code></div>
-          <div><code>fpSup/LUTDATA/&lt;cam1&gt;.JFT</code></div>
+          <div><code>studio/studio.cube</code></div>
+          <div><code>studio/&lt;cam1&gt;.JFT</code></div>
+          <div class="meta">2.2 / 非等效定义导出为 Studio 包，不写入 fpSup/</div>
         </div>
 
         <div class="export-actions">
-          <button type="button" id="exportSdBtn" class="btn-primary">导出 SD 卡包 (ZIP)</button>
+          <button type="button" id="exportSdBtn" class="btn-primary">导出交付包 (ZIP)</button>
           <button type="button" id="exportBtn" class="btn-secondary">仅导出 .JFT</button>
         </div>
+        <button type="button" id="exportUnscoredBtn" class="btn-ghost btn-block" title="无参考 LUT 时导出仅含硬件参数的 .JFT；文件头为零占位，机内会显示 100%，不代表准确度">无评分导出（仅硬件参数）</button>
         <button type="button" id="exportAllLooksSdBtn" class="btn-secondary btn-block export-all-btn" disabled title="将「我的风格库」中全部自定义风格导出为带日期文件夹的 SD 卡 ZIP 包">导出全部风格到 SD (0)</button>
         <p class="meta" id="exportMeta"></p>
 

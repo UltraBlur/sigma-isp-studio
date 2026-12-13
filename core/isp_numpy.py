@@ -55,11 +55,7 @@ def knee(v: np.ndarray, kn) -> np.ndarray:
     return np.where(v < 0, -np.abs(out), out)
 
 
-def lab709(rgb: np.ndarray, exact: bool = False) -> np.ndarray:
-    """``jf_rgb_lab``: 709 code RGB (gamma 2.4, clipped) -> Lab (D65)."""
-    c = np.clip(rgb, 0.0, 1.0)
-    lin = np.power(c, 2.4) if exact else hwmath.pow24(c)
-    xyz = lin @ K.M_RGB2XYZ.T / K.WHITE_XYZ
+def _xyz_to_lab(xyz: np.ndarray, exact: bool = False) -> np.ndarray:
     if exact:
         f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16.0 / 116.0)
     else:
@@ -67,6 +63,53 @@ def lab709(rgb: np.ndarray, exact: bool = False) -> np.ndarray:
     return np.stack([116.0 * f[..., 1] - 16.0,
                      500.0 * (f[..., 0] - f[..., 1]),
                      200.0 * (f[..., 1] - f[..., 2])], axis=-1)
+
+
+def lab709(rgb: np.ndarray, exact: bool = False) -> np.ndarray:
+    """``jf_rgb_lab``: 709 code RGB (gamma 2.4, clipped) -> Lab (D65)."""
+    c = np.clip(rgb, 0.0, 1.0)
+    lin = np.power(c, 2.4) if exact else hwmath.pow24(c)
+    xyz = lin @ K.M_RGB2XYZ.T / K.WHITE_XYZ
+    return _xyz_to_lab(xyz, exact=exact)
+
+
+def output_code_to_lab(code: np.ndarray, encoding: str = "srgb-g22",
+                       exact: bool = False) -> np.ndarray:
+    """Output code value -> Lab (D65) under the declared output encoding.
+
+    This is the Studio evaluation path (M6.5).  ``lab709`` remains the
+    upstream-compatible 709/Gamma 2.4 function and is not changed.
+    """
+    from . import colorspace
+    lin = colorspace.decode_output(np.clip(code, 0.0, 1.0), encoding)
+    xyz = lin @ K.M_RGB2XYZ.T / K.WHITE_XYZ
+    return _xyz_to_lab(xyz, exact=exact)
+
+
+def lab_output(xs: np.ndarray, P, tone, split: bool | None = None,
+               encoding: str = "srgb-g22", exact: bool = False) -> np.ndarray:
+    """The chain followed by the configured output-code -> Lab conversion."""
+    return output_code_to_lab(code_rgb(xs, P, tone, split), encoding, exact=exact)
+
+
+def packed_output_lab(pay: bytes, xs: np.ndarray, encoding: str = "srgb-g22",
+                      exact: bool = False) -> np.ndarray:
+    """Payload -> (P, tone) -> Lab under the configured output encoding."""
+    P, tone = K.params_from_payload(pay)
+    return lab_output(xs, P, tone, encoding=encoding, exact=exact)
+
+
+def linear709_to_lab(linear: np.ndarray, exact: bool = False) -> np.ndarray:
+    """**Linear** Rec.709/D65 light -> Lab (D65), the twin of :func:`lab709`.
+
+    ``lab709`` takes Gamma 2.4 *code* values.  Handing it linear light (the old
+    calibration bug) maps 0.18 to L* = 13.42 instead of 49.50.  Both functions
+    share the same XYZ white point and Lab formula; only the input encoding
+    differs.
+    """
+    lin = np.asarray(linear, np.float64)
+    xyz = np.clip(lin, 0.0, 1.0) @ K.M_RGB2XYZ.T / K.WHITE_XYZ
+    return _xyz_to_lab(xyz, exact=exact)
 
 
 def code_rgb(xs: np.ndarray, P, tone, split: bool | None = None) -> np.ndarray:

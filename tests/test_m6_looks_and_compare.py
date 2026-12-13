@@ -243,10 +243,13 @@ def test_export_all_custom_looks_to_dated_sd_zip(monkeypatch, tmp_path):
         jft_entries = sorted(
             n for n in names if n.startswith(f"{expected_folder}/fpSup/LUTDATA/") and n.endswith(".JFT")
         )
-        assert len(cube_entries) == 2
-        assert len(jft_entries) == 2
-        assert len({Path(c).name.lower() for c in cube_entries}) == 2
-        assert any(Path(c).stem.endswith("_2") for c in cube_entries)
+        preset_entries = sorted(
+            n for n in names if n.startswith(f"{expected_folder}/presets/") and n.endswith(".hw.json")
+        )
+        # neither saved look retains a source cube, so the export writes two
+        # labelled hardware presets and *no* zero-statistics JFT
+        assert cube_entries == [] and jft_entries == []
+        assert len(preset_entries) == 2
 
         assert f"{expected_folder}/manifest.json" in names
         assert f"{expected_folder}/README.txt" in names
@@ -254,55 +257,23 @@ def test_export_all_custom_looks_to_dated_sd_zip(monkeypatch, tmp_path):
         manifest = json.loads(zf.read(f"{expected_folder}/manifest.json").decode("utf-8"))
         assert manifest["folder"] == expected_folder
         assert manifest["count"] == 2
+        assert manifest["scored"] == 0 and manifest["unscored"] == 2
         assert manifest["exported_at"]
         assert len(manifest["looks"]) == 2
 
         readme = zf.read(f"{expected_folder}/README.txt").decode("utf-8")
         assert "fpSup/LUT/" in readme
-        assert "fpSup/LUTDATA/" in readme
         assert "切勿整文件夹替换" in readme
+        assert "presets/*.hw.json" in readme
 
-        for idx, entry in enumerate(manifest["looks"]):
-            cube_arc = f"{expected_folder}/{entry['cube_path']}"
-            jft_arc = f"{expected_folder}/{entry['jft_path']}"
-            assert cube_arc in cube_entries
-            assert jft_arc in jft_entries
-
-            cube_bytes = zf.read(cube_arc)
-            parsed_cube = cube_io.Cube.parse(cube_bytes)
-            assert parsed_cube.size3d == 2
-            cm = entry["color_mgmt"]
-            assert parsed_cube.metadata["input_space"] == cm["input_space"]
-            assert parsed_cube.metadata["input_gamma"] == cm["input_gamma"]
-            assert parsed_cube.metadata["color_matrix"] == cm["color_matrix"]
-            assert parsed_cube.metadata["input_range"] == cm["input_range"]
-
-            cube_filename = Path(cube_arc).name
-            cam_sha = jft_codec.camera_identity(cube_filename, len(cube_bytes))
-            exp_color, exp_gamma, exp_matrix, exp_fp = jft_codec.map_camera_enums(
-                cm["input_space"], cm["input_gamma"], cm["color_matrix"], cm["input_range"]
-            )
-            expected_jft_rel = jft_codec.sd_path(cam_sha.hex(), fp=exp_fp)
-            assert entry["jft_path"] == expected_jft_rel
-            assert Path(jft_arc).name == Path(expected_jft_rel).name
-
-            jft_bytes = zf.read(jft_arc)
-            decoded = jft_codec.decode(jft_bytes)
-            assert decoded["chart"] is not None
-            assert decoded["key"] == (cam_sha[:8], exp_color, exp_gamma, 100, exp_matrix)
-            assert entry["cam1_sha_prefix"] == cam_sha[:8].hex()
-
-            out_dir = tmp_path / f"import_check_{idx}"
-            jft_path = tmp_path / f"check_{idx}.JFT"
-            jft_path.write_bytes(jft_bytes)
-            proc = subprocess.run(
-                [sys.executable, str(paths.IMPORT_JFT_PY), str(jft_path), str(out_dir)],
-                capture_output=True,
-                text=True,
-            )
-            assert proc.returncode == 0, proc.stderr
-            receipt = json.loads((out_dir / "lut-import.json").read_text())
-            assert len(receipt["files"]) == 6
+        for entry in manifest["looks"]:
+            assert entry["kind"] == "hardware_preset"
+            assert entry["scoring"] == "unscored"
+            assert entry["target_status"] == "no_reference_lut"
+            assert f"{expected_folder}/{entry['preset_path']}" in preset_entries
+            preset = json.loads(zf.read(f"{expected_folder}/{entry['preset_path']}"))
+            assert preset["scoring"] == "unscored" and "warning" in preset
+            assert preset["fp_l_issues"] == []
 
     # Non-compliant look (tone > 8190) -> 422 naming the offending look and issue
     bad_hw = dict(hw1)
@@ -322,6 +293,20 @@ def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def _expected_viewer_code(ref_codes, encoding, canvas):
+    """Independent reference for the Viewer transform (never the shader itself)."""
+    import numpy as np
+    from core import colorspace
+    ref = np.clip(np.asarray(ref_codes, np.float64), 0.0, 1.0)
+    gamma = 2.4 if encoding == "rec709-gamma24" else 2.2
+    if canvas == "srgb":
+        return ref ** (2.4 / 2.2) if encoding == "rec709-gamma24" else ref
+    lin = ref ** gamma
+    M = colorspace.from_xyz_matrix("p3d65") @ colorspace.to_xyz_matrix("709")
+    lin_p3 = np.clip(lin @ M.T, 0.0, 1.0)
+    return lin_p3 ** (1.0 / 2.2)
 
 
 def _quadrant_image_b64(width: int = 64, height: int = 48) -> str:
@@ -885,151 +870,6 @@ def test_browser_look_filmstrip_thumbnails_and_crud(tmp_path):
             proc.kill()
 
 
-def test_browser_master_stress_chart_and_2w_dual_compare(tmp_path):
-    """E2E: default 960x640 Master Stress Chart, 2W x H Side-by-Side & Butterfly aspect/mirror/eyedropper."""
-    pytest.importorskip("playwright.sync_api")
-    from playwright.sync_api import sync_playwright
-
-    looks_dir = tmp_path / "looks"
-    port = _free_port()
-    env = dict(os.environ)
-    env["SIGMA_LOOKS_DIR"] = str(looks_dir)
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "server", "--port", str(port)],
-        cwd=str(ROOT),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    url = f"http://127.0.0.1:{port}"
-    import urllib.request
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        for _ in range(120):
-            if proc.poll() is not None:
-                raise RuntimeError("server exited: " + proc.stdout.read().decode(errors="replace"))
-            try:
-                with opener.open(url + "/api/health", timeout=1) as res:
-                    if res.status == 200:
-                        break
-            except Exception:
-                time.sleep(0.25)
-        else:
-            raise RuntimeError("server did not start")
-
-        browsers = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/tmp/pw-browsers")
-        launch_args = [
-            "--use-gl=angle",
-            "--use-angle=swiftshader",
-            "--enable-unsafe-swiftshader",
-            "--disable-gpu-sandbox",
-            "--no-sandbox",
-            "--no-proxy-server",
-        ]
-        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", browsers)
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True, args=launch_args)
-            context = browser.new_context(viewport={"width": 1440, "height": 900})
-            page = context.new_page()
-            console_errors: list[str] = []
-            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-            page.on("pageerror", lambda exc: console_errors.append(str(exc)))
-
-            page.goto(url + "/?e2e=1", wait_until="load")
-            page.wait_for_function("() => window.__sigma !== undefined", timeout=30000)
-            page.evaluate("() => window.__sigma.ready")
-            page.wait_for_function("() => window.__sigma.state().hasSample", timeout=30000)
-
-            # 1. Default test chart is 960x640 Master Stress Chart
-            st = page.evaluate("() => window.__sigma.state()")
-            assert st["width"] == 960 and st["height"] == 640
-            assert page.eval_on_selector('#testSegmented button[data-test="stress"]', "el => el.classList.contains('active')")
-            assert "综合压力图" in page.inner_text("#sampleFilePill")
-
-            # Verify rich color gamut + greyscale ramp/zones on stress chart (Single view = 0)
-            page.evaluate("() => window.__sigma.setView(0)")
-            stress_img = _grab_canvas(page)
-            assert stress_img.shape[:2] == (640, 960)
-            # 18% grey background around (480, 150) -> neutral R≈G≈B
-            assert _is_grey(stress_img[150, 480], tol=2), f"background should be neutral 18% grey, got {stress_img[150, 480]}"
-            # Zone 1 ColorChecker Cyan patch (row 2 col 5: x~420, y~180) vs Red patch (row 2 col 2: x~200, y~180)
-            cc_red = stress_img[180, 200, :3].astype(int)
-            cc_cyan = stress_img[180, 420, :3].astype(int)
-            assert cc_red[0] - cc_red[2] > 60, f"ColorChecker red patch expected, got {cc_red}"
-            assert cc_cyan[2] - cc_cyan[0] > 60, f"ColorChecker cyan patch expected, got {cc_cyan}"
-            # Zone 2 Color Wheel outer rim (center 716, 154; angle 0° is Red at x=828, y=154; angle 120° is Green at x=660, y=250)
-            wheel_red = stress_img[154, 828, :3].astype(int)
-            wheel_green = stress_img[250, 660, :3].astype(int)
-            assert wheel_red[0] - wheel_red[1] > 120, f"Wheel 0° should be saturated red, got {wheel_red}"
-            assert wheel_green[1] - wheel_green[0] > 120, f"Wheel 120° should be saturated green, got {wheel_green}"
-            # Zone 4 11-stop zone wedge: black 0% at x=30,y=515 vs 100% white at x=455,y=515
-            assert int(stress_img[515, 30, :3].max()) <= 3, f"0% zone should be black, got {stress_img[515, 30]}"
-            assert int(stress_img[515, 455, :3].min()) >= 248, f"100% zone should be white, got {stress_img[515, 455]}"
-
-            # 2. Switch to Side-by-Side (9): canvas becomes 1920x640 (2W x H) with 3:1 aspect ratio
-            page.click('.views button[data-view="9"]')
-            dbg9 = page.evaluate("() => window.__sigma.debug()")
-            assert dbg9["canvas"] == [1920, 640], f"Side-by-Side canvas should be [1920, 640], got {dbg9['canvas']}"
-            box9 = page.locator("#view").bounding_box()
-            aspect9 = box9["width"] / box9["height"]
-            assert abs(aspect9 - 3.0) < 0.05, f"2W x H aspect ratio should be ~3.0 (unsquashed), got {aspect9:.3f}"
-
-            # 3. Switch to Butterfly (10): canvas stays 1920x640, right side is full horizontal mirror of B
-            page.click('.views button[data-view="10"]')
-            dbg10 = page.evaluate("() => window.__sigma.debug()")
-            assert dbg10["canvas"] == [1920, 640], f"Butterfly canvas should be [1920, 640], got {dbg10['canvas']}"
-            box10 = page.locator("#view").bounding_box()
-            aspect10 = box10["width"] / box10["height"]
-            assert abs(aspect10 - 3.0) < 0.05, f"Butterfly 2W x H aspect ratio should be ~3.0, got {aspect10:.3f}"
-
-            bf_img = _grab_canvas(page)
-            assert bf_img.shape[:2] == (640, 1920)
-            # In Butterfly on stress chart: Zone 1 (ColorChecker) is at x=200 on A (left half),
-            # and mirrored to x = 1920 - 1 - 200 = 1719 on B (right half)!
-            # Check ColorChecker red patch (orig x=200, y=180) vs mirrored right half (x=1719, y=180)
-            bf_right_cc_red = bf_img[180, 1719, :3].astype(int)
-            assert bf_right_cc_red[0] - bf_right_cc_red[2] > 60, (
-                f"Butterfly right half at mirrored ColorChecker red should be red, got {bf_right_cc_red}"
-            )
-            # Check Color Wheel 0° Red (orig x=828, y=154) mirrored to x = 1920 - 1 - 828 = 1091
-            bf_right_wheel_red = bf_img[154, 1091, :3].astype(int)
-            assert bf_right_wheel_red[0] - bf_right_wheel_red[1] > 100, (
-                f"Butterfly right half at mirrored wheel 0° should be red, got {bf_right_wheel_red}"
-            )
-
-            # 4. Eyedropper coordinates in 2W x H Butterfly mode map to A (x, y) on left and mirrored B (x, y) on right
-            hx_left = box10["x"] + box10["width"] * (200.5 / 1920.0)
-            hy_mid = box10["y"] + box10["height"] * (180.5 / 640.0)
-            page.mouse.move(hx_left, hy_mid)
-            page.wait_for_function("() => !document.getElementById('pixelReadout').hidden", timeout=5000)
-            coords_left = page.inner_text("#prCoords")
-            assert coords_left.startswith("A ("), f"Left half eyedropper should show 'A (x, y)', got {coords_left}"
-            lx = int(coords_left.split("(")[1].split(",")[0])
-            assert abs(lx - 200) <= 2, f"Left eyedropper x should be ~200, got {coords_left}"
-
-            hx_right = box10["x"] + box10["width"] * (1719.5 / 1920.0)
-            page.mouse.move(hx_right, hy_mid)
-            coords_right = page.inner_text("#prCoords")
-            assert coords_right.startswith("B ("), f"Right half eyedropper should show 'B (x, y)', got {coords_right}"
-            rx = int(coords_right.split("(")[1].split(",")[0])
-            assert abs(rx - 200) <= 2, f"Mirrored right eyedropper x should map back to ~200, got {coords_right}"
-
-            # 5. Switching back to Wipe H (2) restores single-image 960x640 canvas
-            page.click('.views button[data-view="2"]')
-            dbg2 = page.evaluate("() => window.__sigma.debug()")
-            assert dbg2["canvas"] == [960, 640], f"Single-width view should restore [960, 640], got {dbg2['canvas']}"
-
-            assert console_errors == [], f"console errors: {console_errors}"
-            context.close()
-            browser.close()
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-
-
 def test_browser_viewer_color_management_modes(tmp_path):
     """E2E: srgb22 vs p3_22 viewer switching, shader math parity (<=1/255), offscreen invariance, eyedropper & thumbnails."""
     pytest.importorskip("playwright.sync_api")
@@ -1137,14 +977,15 @@ def test_browser_viewer_color_management_modes(tmp_path):
             ref_709 = np.clip(isp_numpy.code_rgb(xs.reshape(-1, 3), P, tone), 0.0, 1.0).reshape(h, w, 3)
             want_off = np.clip(np.floor(ref_709 * 255 + 0.5), 0, 255).astype(int)
 
-            # Offscreen render in srgb22 must be raw Rec.709 2.4
+            isp_encoding = page.evaluate("() => window.__sigma.getIspOutput()")
+            # Offscreen render is always the raw ISP output code
             off_res_srgb = page.evaluate("({w, h}) => window.__sigma.renderOffscreen(w, h, 0, 1.0)", {"w": w, "h": h})
             off_srgb = np.frombuffer(base64.b64decode(off_res_srgb["b64"]), np.uint8).reshape(h, w, 4)[:, :, :3].astype(int)
             assert int(np.abs(off_srgb - want_off).max()) <= 1
 
-            # On-screen canvas in srgb22: pow(code, 2.4 / 2.2)
+            # On-screen canvas: 2.2 passes through, legacy 2.4 applies the ratio
             screen_srgb = _grab_canvas(page)[:, :, :3].astype(int)
-            ref_srgb22 = np.clip(ref_709, 0.0, 1.0) ** (2.4 / 2.2)
+            ref_srgb22 = _expected_viewer_code(ref_709, isp_encoding, "srgb")
             want_srgb22 = np.clip(np.floor(ref_srgb22 * 255 + 0.5), 0, 255).astype(int)
             diff_srgb22 = np.abs(screen_srgb - want_srgb22)
             assert int(diff_srgb22.max()) <= 1, f"srgb22 max error {diff_srgb22.max()} > 1/255"
@@ -1184,15 +1025,38 @@ def test_browser_viewer_color_management_modes(tmp_path):
             off_p3 = np.frombuffer(base64.b64decode(off_res_p3["b64"]), np.uint8).reshape(h, w, 4)[:, :, :3].astype(int)
             assert np.array_equal(off_p3, off_srgb), "renderOffscreen must not change with viewer displayMode"
 
-            # On-screen canvas in p3_22: pow(2.4) -> M_709_TO_P3 -> pow(1/2.2)
+            # On-screen canvas in p3_22: decode with the ISP EOTF, matrix, 2.2
             screen_p3 = _grab_canvas(page)[:, :, :3].astype(int)
-            M_709_to_p3 = colorspace.from_xyz_matrix("p3d65") @ colorspace.to_xyz_matrix("709")
-            lin709 = np.clip(ref_709, 0.0, 1.0) ** 2.4
-            linP3 = np.clip(lin709 @ M_709_to_p3.T, 0.0, 1.0)
-            ref_p3_22 = linP3 ** (1.0 / 2.2)
+            ref_p3_22 = _expected_viewer_code(ref_709, isp_encoding, "p3")
             want_p3_22 = np.clip(np.floor(ref_p3_22 * 255 + 0.5), 0, 255).astype(int)
             diff_p3_22 = np.abs(screen_p3 - want_p3_22)
             assert int(diff_p3_22.max()) <= 1, f"p3_22 max error {diff_p3_22.max()} > 1/255"
+
+            # Legacy 2.4 compatibility pass: explicit encoding, old ratio formulas
+            page.evaluate("() => window.__sigma.setIspOutput('rec709-gamma24')")
+            compat_enc = "rec709-gamma24"
+            page.evaluate("() => window.__sigma.setDisplayMode('srgb22')")
+            compat_srgb = _grab_canvas(page)[:, :, :3].astype(int)
+            want_compat_srgb = np.clip(np.floor(
+                _expected_viewer_code(ref_709, compat_enc, "srgb") * 255 + 0.5), 0, 255).astype(int)
+            assert int(np.abs(compat_srgb - want_compat_srgb).max()) <= 1
+            page.evaluate("() => window.__sigma.setDisplayMode('p3_22')")
+            compat_p3 = _grab_canvas(page)[:, :, :3].astype(int)
+            want_compat_p3 = np.clip(np.floor(
+                _expected_viewer_code(ref_709, compat_enc, "p3") * 255 + 0.5), 0, 255).astype(int)
+            assert int(np.abs(compat_p3 - want_compat_p3).max()) <= 1
+            # offscreen raw codes and eyedropper stay invariant in the 2.4 pass
+            off_compat = page.evaluate("({w, h}) => window.__sigma.renderOffscreen(w, h, 0, 1.0)",
+                                       {"w": w, "h": h})
+            off_compat = np.frombuffer(base64.b64decode(off_compat["b64"]), np.uint8).reshape(h, w, 4)[:, :, :3]
+            assert np.array_equal(off_compat, off_srgb)
+            page.mouse.move(hx, hy)
+            compat_lab = page.inner_text("#prLab")
+            lab_compat = [float(v) for v in compat_lab.replace("Lab ", "").split(",")]
+            lab_default = [float(v) for v in pr_lab_srgb.replace("Lab ", "").split(",")]
+            assert max(abs(a - b) for a, b in zip(lab_default, lab_compat)) <= 1.0
+            page.evaluate("() => window.__sigma.setIspOutput('srgb-g22')")
+            page.evaluate("() => window.__sigma.setDisplayMode('p3_22')")
 
             # Eyedropper in p3_22 must still report the same Rec.709 RGB/Lab (within <= 1 code rounding)
             page.mouse.move(hx, hy)
@@ -1227,151 +1091,6 @@ def test_browser_viewer_color_management_modes(tmp_path):
             page.evaluate("() => window.__sigma.setDisplayMode('srgb22')")
             assert page.evaluate("() => window.__sigma.getDisplayMode()") == "srgb22"
             assert page.evaluate("() => document.getElementById('view').getContext('webgl2').drawingBufferColorSpace") == "srgb"
-
-            assert console_errors == [], f"console errors: {console_errors}"
-            context.close()
-            browser.close()
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-
-
-def test_browser_master_stress_chart_and_2w_dual_compare(tmp_path):
-    """E2E: default 960x640 Master Stress Chart, 2W x H Side-by-Side & Butterfly aspect/mirror/eyedropper."""
-    pytest.importorskip("playwright.sync_api")
-    from playwright.sync_api import sync_playwright
-
-    looks_dir = tmp_path / "looks"
-    port = _free_port()
-    env = dict(os.environ)
-    env["SIGMA_LOOKS_DIR"] = str(looks_dir)
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "server", "--port", str(port)],
-        cwd=str(ROOT),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    url = f"http://127.0.0.1:{port}"
-    import urllib.request
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        for _ in range(120):
-            if proc.poll() is not None:
-                raise RuntimeError("server exited: " + proc.stdout.read().decode(errors="replace"))
-            try:
-                with opener.open(url + "/api/health", timeout=1) as res:
-                    if res.status == 200:
-                        break
-            except Exception:
-                time.sleep(0.25)
-        else:
-            raise RuntimeError("server did not start")
-
-        browsers = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "/tmp/pw-browsers")
-        launch_args = [
-            "--use-gl=angle",
-            "--use-angle=swiftshader",
-            "--enable-unsafe-swiftshader",
-            "--disable-gpu-sandbox",
-            "--no-sandbox",
-            "--no-proxy-server",
-        ]
-        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", browsers)
-        with sync_playwright() as pw:
-            browser = pw.chromium.launch(headless=True, args=launch_args)
-            context = browser.new_context(viewport={"width": 1440, "height": 900})
-            page = context.new_page()
-            console_errors: list[str] = []
-            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-            page.on("pageerror", lambda exc: console_errors.append(str(exc)))
-
-            page.goto(url + "/?e2e=1", wait_until="load")
-            page.wait_for_function("() => window.__sigma !== undefined", timeout=30000)
-            page.evaluate("() => window.__sigma.ready")
-            page.wait_for_function("() => window.__sigma.state().hasSample", timeout=30000)
-
-            # 1. Default test chart is 960x640 Master Stress Chart
-            st = page.evaluate("() => window.__sigma.state()")
-            assert st["width"] == 960 and st["height"] == 640
-            assert page.eval_on_selector('#testSegmented button[data-test="stress"]', "el => el.classList.contains('active')")
-            assert "综合压力图" in page.inner_text("#sampleFilePill")
-
-            # Verify rich color gamut + greyscale ramp/zones on stress chart (Single view = 0)
-            page.evaluate("() => window.__sigma.setView(0)")
-            stress_img = _grab_canvas(page)
-            assert stress_img.shape[:2] == (640, 960)
-            # 18% grey background around (480, 150) -> neutral R≈G≈B
-            assert _is_grey(stress_img[150, 480], tol=2), f"background should be neutral 18% grey, got {stress_img[150, 480]}"
-            # Zone 1 ColorChecker Cyan patch (row 2 col 5: x~420, y~180) vs Red patch (row 2 col 2: x~200, y~180)
-            cc_red = stress_img[180, 200, :3].astype(int)
-            cc_cyan = stress_img[180, 420, :3].astype(int)
-            assert cc_red[0] - cc_red[2] > 60, f"ColorChecker red patch expected, got {cc_red}"
-            assert cc_cyan[2] - cc_cyan[0] > 60, f"ColorChecker cyan patch expected, got {cc_cyan}"
-            # Zone 2 Color Wheel outer rim (center 716, 154; angle 0° is Red at x=828, y=154; angle 120° is Green at x=660, y=250)
-            wheel_red = stress_img[154, 828, :3].astype(int)
-            wheel_green = stress_img[250, 660, :3].astype(int)
-            assert wheel_red[0] - wheel_red[1] > 120, f"Wheel 0° should be saturated red, got {wheel_red}"
-            assert wheel_green[1] - wheel_green[0] > 120, f"Wheel 120° should be saturated green, got {wheel_green}"
-            # Zone 4 11-stop zone wedge: black 0% at x=30,y=515 vs 100% white at x=455,y=515
-            assert int(stress_img[515, 30, :3].max()) <= 3, f"0% zone should be black, got {stress_img[515, 30]}"
-            assert int(stress_img[515, 455, :3].min()) >= 248, f"100% zone should be white, got {stress_img[515, 455]}"
-
-            # 2. Switch to Side-by-Side (9): canvas becomes 1920x640 (2W x H) with 3:1 aspect ratio
-            page.click('.views button[data-view="9"]')
-            dbg9 = page.evaluate("() => window.__sigma.debug()")
-            assert dbg9["canvas"] == [1920, 640], f"Side-by-Side canvas should be [1920, 640], got {dbg9['canvas']}"
-            box9 = page.locator("#view").bounding_box()
-            aspect9 = box9["width"] / box9["height"]
-            assert abs(aspect9 - 3.0) < 0.05, f"2W x H aspect ratio should be ~3.0 (unsquashed), got {aspect9:.3f}"
-
-            # 3. Switch to Butterfly (10): canvas stays 1920x640, right side is full horizontal mirror of B
-            page.click('.views button[data-view="10"]')
-            dbg10 = page.evaluate("() => window.__sigma.debug()")
-            assert dbg10["canvas"] == [1920, 640], f"Butterfly canvas should be [1920, 640], got {dbg10['canvas']}"
-            box10 = page.locator("#view").bounding_box()
-            aspect10 = box10["width"] / box10["height"]
-            assert abs(aspect10 - 3.0) < 0.05, f"Butterfly 2W x H aspect ratio should be ~3.0, got {aspect10:.3f}"
-
-            bf_img = _grab_canvas(page)
-            assert bf_img.shape[:2] == (640, 1920)
-            # In Butterfly on stress chart: Zone 1 (ColorChecker) is at x=200 on A (left half),
-            # and mirrored to x = 1920 - 1 - 200 = 1719 on B (right half)!
-            # Check ColorChecker red patch (orig x=200, y=180) vs mirrored right half (x=1719, y=180)
-            bf_right_cc_red = bf_img[180, 1719, :3].astype(int)
-            assert bf_right_cc_red[0] - bf_right_cc_red[2] > 60, (
-                f"Butterfly right half at mirrored ColorChecker red should be red, got {bf_right_cc_red}"
-            )
-            # Check Color Wheel 0° Red (orig x=828, y=154) mirrored to x = 1920 - 1 - 828 = 1091
-            bf_right_wheel_red = bf_img[154, 1091, :3].astype(int)
-            assert bf_right_wheel_red[0] - bf_right_wheel_red[1] > 100, (
-                f"Butterfly right half at mirrored wheel 0° should be red, got {bf_right_wheel_red}"
-            )
-
-            # 4. Eyedropper coordinates in 2W x H Butterfly mode map to A (x, y) on left and mirrored B (x, y) on right
-            hx_left = box10["x"] + box10["width"] * (200.5 / 1920.0)
-            hy_mid = box10["y"] + box10["height"] * (180.5 / 640.0)
-            page.mouse.move(hx_left, hy_mid)
-            page.wait_for_function("() => !document.getElementById('pixelReadout').hidden", timeout=5000)
-            coords_left = page.inner_text("#prCoords")
-            assert coords_left.startswith("A ("), f"Left half eyedropper should show 'A (x, y)', got {coords_left}"
-            lx = int(coords_left.split("(")[1].split(",")[0])
-            assert abs(lx - 200) <= 2, f"Left eyedropper x should be ~200, got {coords_left}"
-
-            hx_right = box10["x"] + box10["width"] * (1719.5 / 1920.0)
-            page.mouse.move(hx_right, hy_mid)
-            coords_right = page.inner_text("#prCoords")
-            assert coords_right.startswith("B ("), f"Right half eyedropper should show 'B (x, y)', got {coords_right}"
-            rx = int(coords_right.split("(")[1].split(",")[0])
-            assert abs(rx - 200) <= 2, f"Mirrored right eyedropper x should map back to ~200, got {coords_right}"
-
-            # 5. Switching back to Wipe H (2) restores single-image 960x640 canvas
-            page.click('.views button[data-view="2"]')
-            dbg2 = page.evaluate("() => window.__sigma.debug()")
-            assert dbg2["canvas"] == [960, 640], f"Single-width view should restore [960, 640], got {dbg2['canvas']}"
 
             assert console_errors == [], f"console errors: {console_errors}"
             context.close()

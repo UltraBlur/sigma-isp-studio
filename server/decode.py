@@ -25,13 +25,30 @@ import numpy as np
 
 WB_MODES = ("camera", "auto", "none")
 HIGHLIGHT_MODES = ("clip", "blend", "rebuild")
+#: how a raw file's samples reach the chain.
+#: ``color-managed`` = rawpy sRGB (embedded ColorMatrix applied) -> cam_std;
+#: ``native`` = rawpy ColorSpace.raw, no camera matrix; ``auto`` keeps the
+#: historical behaviour (color-managed when rawpy exposes it).
+RAW_MODES = ("auto", "color-managed", "native")
+#: how the decoded exposure is aligned to the camera's own rendering.
+EXPOSURE_MODES = ("auto", "thumb", "baseline", "none")
+#: how an 8-bit raster's code values are interpreted before linearisation.
+#: ``srgb`` is right for an ICC-managed file (the decoder converts to sRGB
+#: first); ``gamma24`` is right when the file really is Rec.709 Gamma 2.4 code
+#: (e.g. the camera's own chart JPEG for sensor calibration).
+RASTER_CURVES = ("srgb", "gamma24")
 
 
-def _validate_raw_options(wb_mode: str, highlight_mode: str) -> None:
+def _validate_raw_options(wb_mode: str, highlight_mode: str,
+                          raw_mode: str = "auto", exposure_mode: str = "auto") -> None:
     if wb_mode not in WB_MODES:
         raise ValueError(f"unsupported wb_mode {wb_mode!r}; expected one of {WB_MODES}")
     if highlight_mode not in HIGHLIGHT_MODES:
         raise ValueError(f"unsupported highlight_mode {highlight_mode!r}; expected one of {HIGHLIGHT_MODES}")
+    if raw_mode not in RAW_MODES:
+        raise ValueError(f"unsupported raw_mode {raw_mode!r}; expected one of {RAW_MODES}")
+    if exposure_mode not in EXPOSURE_MODES:
+        raise ValueError(f"unsupported exposure_mode {exposure_mode!r}; expected one of {EXPOSURE_MODES}")
 
 
 @dataclass
@@ -43,6 +60,8 @@ class Sample:
     bit_depth: int = 8
     wb_mode: str = "camera"
     highlight_mode: str = "clip"
+    decode_path: str = ""        # "raw-color-managed" | "raw-native" | "raster-srgb" ...
+    exposure_strategy: str = ""  # "thumb" | "baseline" | "none"
 
     @property
     def height(self) -> int:
@@ -56,6 +75,7 @@ class Sample:
         return dict(source=self.source, kind=self.kind, width=self.width,
                     height=self.height, bit_depth=self.bit_depth, note=self.note,
                     wb_mode=self.wb_mode, highlight_mode=self.highlight_mode,
+                    decode_path=self.decode_path, exposure_strategy=self.exposure_strategy,
                     min=float(self.rgb.min()), max=float(self.rgb.max()),
                     mean=float(self.rgb.mean()))
 
@@ -70,7 +90,8 @@ class Sample:
         reduced = trimmed.reshape(h2, step, w2, step, 3).mean(axis=(1, 3))
         return Sample(rgb=reduced.astype(np.float32), source=self.source, kind=self.kind,
                       note=self.note + f" (downscaled x{step})", bit_depth=self.bit_depth,
-                      wb_mode=self.wb_mode, highlight_mode=self.highlight_mode)
+                      wb_mode=self.wb_mode, highlight_mode=self.highlight_mode,
+                      decode_path=self.decode_path, exposure_strategy=self.exposure_strategy)
 
 
 def _srgb_to_linear(x: np.ndarray) -> np.ndarray:
@@ -83,19 +104,25 @@ def decode(
     filename: str = "",
     wb_mode: str = "camera",
     highlight_mode: str = "clip",
+    raster_curve: str = "srgb",
+    raw_mode: str = "auto",
+    exposure_mode: str = "auto",
 ) -> Sample:
-    _validate_raw_options(wb_mode, highlight_mode)
+    _validate_raw_options(wb_mode, highlight_mode, raw_mode, exposure_mode)
+    if raster_curve not in RASTER_CURVES:
+        raise ValueError(f"unsupported raster_curve {raster_curve!r}; expected {RASTER_CURVES}")
     suffix = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if suffix in ("npy", "raw32"):
         return _decode_npy(data, filename)
     if suffix in ("dng", "nef", "cr2", "arw", "raf", "orf", "rw2", "pef"):
-        return _decode_raw(data, filename, wb_mode=wb_mode, highlight_mode=highlight_mode)
+        return _decode_raw(data, filename, wb_mode=wb_mode, highlight_mode=highlight_mode,
+                           raw_mode=raw_mode, exposure_mode=exposure_mode)
     if suffix in ("tif", "tiff"):
         return _decode_tiff(data, filename)
     if suffix in ("jpg", "jpeg", "png", "webp", "bmp"):
         return _decode_raster(data, filename)
     # last resort: let Pillow identify it
-    return _decode_raster(data, filename)
+    return _decode_raster(data, filename, curve=raster_curve)
 
 
 def _decode_npy(data: bytes, filename: str) -> Sample:
@@ -166,8 +193,10 @@ def _decode_raw(
     filename: str,
     wb_mode: str = "camera",
     highlight_mode: str = "clip",
+    raw_mode: str = "auto",
+    exposure_mode: str = "auto",
 ) -> Sample:
-    _validate_raw_options(wb_mode, highlight_mode)
+    _validate_raw_options(wb_mode, highlight_mode, raw_mode, exposure_mode)
     try:
         import rawpy
     except ImportError as exc:                      # pragma: no cover - optional
@@ -187,7 +216,20 @@ def _decode_raw(
         else {"user_wb": [1.0, 1.0, 1.0, 1.0]}
     )
     baseline_ev = _read_dng_baseline_exposure(data)
-    use_srgb_ccm = hasattr(rawpy.ColorSpace, "sRGB")
+    can_color_manage = hasattr(rawpy.ColorSpace, "sRGB")
+    if raw_mode == "color-managed":
+        if not can_color_manage:
+            raise ValueError("this rawpy build has no ColorSpace.sRGB; use raw_mode='native'")
+        use_srgb_ccm = True
+    elif raw_mode == "native":
+        use_srgb_ccm = False
+    else:
+        use_srgb_ccm = can_color_manage
+    if wb_mode == "none":
+        if raw_mode == "color-managed":
+            raise ValueError("raw_mode='color-managed' cannot be combined with wb_mode='none': "
+                             "the camera matrix assumes white-balanced input")
+        use_srgb_ccm = False           # un-white-balanced raw math is not sRGB anymore
     out_cs = rawpy.ColorSpace.sRGB if use_srgb_ccm else rawpy.ColorSpace.raw
     thumb_gain = None
     with rawpy.imread(io.BytesIO(data)) as raw:
@@ -207,23 +249,33 @@ def _decode_raw(
 
     # Exposure alignment: prefer embedded camera preview alignment (matches camera/Resolve
     # midtones on SIGMA fp L 12/14-bit DNGs), falling back to DNG BaselineExposure tag.
-    if thumb_gain is not None:
+    strategy = "none"
+    if exposure_mode in ("auto", "thumb") and thumb_gain is not None:
         gain = np.float32(thumb_gain)
+        strategy = "thumb"
         ev_note = f", thumb-EV={np.log2(thumb_gain):+.2f}EV"
-    elif baseline_ev != 0.0:
+    elif exposure_mode in ("auto", "baseline") and baseline_ev != 0.0:
         gain = np.float32(2.0 ** baseline_ev)
+        strategy = "baseline"
         ev_note = f", BaselineExposure={baseline_ev:+.2f}EV"
     else:
+        if exposure_mode == "thumb":
+            ev_note = ", thumb alignment unavailable"
+        elif exposure_mode == "baseline":
+            ev_note = ", no BaselineExposure tag"
+        else:
+            ev_note = ""
         gain = np.float32(1.0)
-        ev_note = ""
 
     arr = arr * gain
     if use_srgb_ccm:
         r2c = _r2c_std_matrix()
         arr = arr @ r2c.T
         cs_note = "rawpy ColorSpace.sRGB->cam_std"
+        path = "raw-color-managed"
     else:
-        cs_note = "rawpy ColorSpace.raw"
+        cs_note = "rawpy ColorSpace.raw (native sensor RGB, no colour matrix)"
+        path = "raw-native"
 
     return Sample(
         rgb=np.clip(arr, 0.0, 4.0).astype(np.float32),
@@ -234,6 +286,8 @@ def _decode_raw(
         bit_depth=16,
         wb_mode=wb_mode,
         highlight_mode=highlight_mode,
+        decode_path=path,
+        exposure_strategy=strategy,
     )
 
 
@@ -271,12 +325,12 @@ def _decode_tiff(data: bytes, filename: str) -> Sample:
                   bit_depth=depth)
 
 
-def _decode_raster(data: bytes, filename: str) -> Sample:
+def _decode_raster(data: bytes, filename: str, curve: str = "srgb") -> Sample:
     from PIL import Image, ImageCms
 
     raw_image = Image.open(io.BytesIO(data))
     icc_bytes = raw_image.info.get("icc_profile")
-    note = "sRGB code -> linear light (Rec.709/D65); this is the camera RGB input"
+    note = f"{curve} code -> linear light (Rec.709/D65); this is the camera RGB input"
     if icc_bytes:
         try:
             src_profile = ImageCms.ImageCmsProfile(io.BytesIO(icc_bytes))
@@ -291,12 +345,18 @@ def _decode_raster(data: bytes, filename: str) -> Sample:
             )
             desc = (ImageCms.getProfileDescription(src_profile) or "").strip()
             prof_tag = desc or "embedded ICC"
-            note = f"embedded ICC ({prof_tag}) -> sRGB -> linear light (Rec.709/D65); this is the camera RGB input"
+            note = (f"embedded ICC ({prof_tag}) -> sRGB -> {curve} decode -> linear light "
+                    f"(Rec.709/D65); this is the camera RGB input")
         except Exception:
             image = raw_image.convert("RGB")
             note = "sRGB code -> linear light (Rec.709/D65; ICC conversion fallback); this is the camera RGB input"
     else:
         image = raw_image.convert("RGB")
     codes = np.asarray(image, np.float32) / 255.0
-    linear = _srgb_to_linear(codes).astype(np.float32)
-    return Sample(rgb=linear, source=filename, kind="srgb8", note=note, bit_depth=8)
+    if curve == "gamma24":
+        linear = np.power(np.clip(codes, 0.0, 1.0), 2.4).astype(np.float32)
+        note = "Gamma 2.4 code -> linear light (declared by the caller)"
+    else:
+        linear = _srgb_to_linear(codes).astype(np.float32)
+    return Sample(rgb=linear, source=filename, kind="srgb8", note=note, bit_depth=8,
+                  decode_path=f"raster-{curve}-icc-to-srgb" if icc_bytes else f"raster-{curve}-srgb")

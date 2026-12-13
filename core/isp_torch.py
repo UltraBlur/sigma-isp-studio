@@ -128,6 +128,29 @@ def knee(v, kn):
     return torch.where(neg, -out, out)
 
 
+def output_code_to_lab(rgb, encoding: str = "srgb-g22"):
+    """Differentiable output code -> Lab (D65) under the declared encoding."""
+    from . import colorspace as _cs
+    if encoding == "srgb-g22":
+        c = torch.clamp(rgb, 0.0, 1.0)
+        lin = torch.pow(c, 2.2)
+    elif encoding == "rec709-gamma24":
+        c = torch.clamp(rgb, 0.0, 1.0)
+        lin = _pow24(c)
+    elif encoding == "srgb":
+        c = torch.clamp(rgb, 0.0, 1.0)
+        lin = torch.where(c <= 0.04045, c / 12.92, torch.pow((c + 0.055) / 1.055, 2.4))
+    else:
+        raise ValueError(f"unknown output encoding {encoding!r}")
+    M = as_tensor(K.M_RGB2XYZ)
+    W = as_tensor(K.WHITE_XYZ)
+    xyz = lin @ M.T / W
+    f = torch.where(xyz > 0.008856, _cbrt(xyz), 7.787 * xyz + 16.0 / 116.0)
+    return torch.stack([116.0 * f[..., 1] - 16.0,
+                        500.0 * (f[..., 0] - f[..., 1]),
+                        200.0 * (f[..., 1] - f[..., 2])], dim=-1)
+
+
 def lab709(rgb):
     c = torch.clamp(rgb, 0.0, 1.0)
     lin = _pow24(c)
@@ -199,8 +222,8 @@ def code_rgb(xs, P, tone, split: bool | None = None):
     return torch.stack([R, G, B], dim=-1)
 
 
-def lab(xs, P, tone, split: bool | None = None):
-    return lab709(code_rgb(xs, P, tone, split))
+def lab(xs, P, tone, split: bool | None = None, encoding: str = "rec709-gamma24"):
+    return output_code_to_lab(code_rgb(xs, P, tone, split), encoding)
 
 
 def build_tone(P, base_tone):
@@ -227,7 +250,7 @@ def build_tone(P, base_tone):
     return torch.clamp(v, 0.0, 1.0)                 # bounded by construction
 
 
-def lab_from_params(xs, P, base_tone, split=None):
+def lab_from_params(xs, P, base_tone, split=None, encoding: str = "rec709-gamma24"):
     """The whole chain as a function of P alone (tone rebuilt from P's knots)."""
     tone = build_tone(P, base_tone)
-    return lab(xs, P, tone, split)
+    return lab(xs, P, tone, split, encoding=encoding)

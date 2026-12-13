@@ -15,6 +15,7 @@ FPLSUP = WORKSPACE / "fplsup"          # kxms/fplsup (fp L 3.02 port)
 JFIT_C = FPSUP / "fpSup/lut/native/jfit.c"
 JFIT_HOST_C = FPSUP / "fpSup/lut/native/host/jfit_host.c"
 JFT_PY = FPSUP / "fpSup/lut/jft.py"
+CHECKER_Q20 = FPSUP / "fpSup/lut/checker_q20.bin"
 CINEMADNG_PY = FPSUP / "fpSup/lut/cinemadng.py"
 COLOR_PY = FPSUP / "fpSup/lut/color.py"
 IMPORT_JFT_PY = FPLSUP / "lut/import_jft.py"

@@ -38,7 +38,8 @@ uniform int uView;             // 0 = ISP, 1 = ref/orig, 2 = wipe H, 8 = wipe V,
 uniform float uSplitPos;
 uniform sampler2D uCompare;    // pre-rendered stock Color Mode reference
 uniform float uUseCompare;     // 1.0 = compare uCompare on left of split (and uView == 1)
-uniform int uDisplayMode;      // 0 = raw Rec.709 2.4 (offscreen/uCompare), 1 = sRGB (EOTF 2.2), 2 = Display P3 (EOTF 2.2)
+uniform int uDisplayMode;      // 0 = raw ISP output codes (offscreen/uCompare), 1 = sRGB canvas, 2 = Display P3 canvas
+uniform int uOutputEncoding;   // 0 = srgb-g22 (Studio default), 1 = legacy rec709-gamma24
 
 const float WHITE = 1918.0;
 const int NTONE = 2048;
@@ -251,9 +252,12 @@ void main() {
     vec2 uv = vec2(sampleX, 1.0 - vUv.y);
     vec3 camera_rgb = uCal * (texture(uImage, uv).rgb * uWbGain * uExposure);
     vec3 fitted = clamp(chain(camera_rgb), 0.0, 1.0);
-    vec3 original = vec3(pow(clamp(camera_rgb.r, 0.0, 1.0), 1.0 / 2.4),
-                         pow(clamp(camera_rgb.g, 0.0, 1.0), 1.0 / 2.4),
-                         pow(clamp(camera_rgb.b, 0.0, 1.0), 1.0 / 2.4));
+    // the un-LUTed camera image is display-linear light: encode it into the same
+    // output code space the fitted chain produces (2.2 by default, 2.4 legacy)
+    float out_gamma = uOutputEncoding == 0 ? 2.2 : 2.4;
+    vec3 original = vec3(pow(clamp(camera_rgb.r, 0.0, 1.0), 1.0 / out_gamma),
+                         pow(clamp(camera_rgb.g, 0.0, 1.0), 1.0 / out_gamma),
+                         pow(clamp(camera_rgb.b, 0.0, 1.0), 1.0 / out_gamma));
     vec3 code = mix(original, fitted, clamp(uAmount, 0.0, 1.0));
     vec3 left_ref = uUseCompare > 0.5 ? texture(uCompare, vec2(compareX, vUv.y)).rgb : original;
     bool is_debug_view = (uView >= 3 && uView <= 7);
@@ -282,9 +286,16 @@ void main() {
     code = clamp(code, 0.0, 1.0);
     if (!is_debug_view) {
         if (uDisplayMode == 1) {
-            code = safe_pow3(code, 2.4 / 2.2);
+            // sRGB-primaries canvas with a pure 2.2 target: a 2.2 output code is
+            // already the displayed value.  The 2.4/2.2 ratio only applies to an
+            // explicitly legacy 709/2.4 output.
+            if (uOutputEncoding == 1) {
+                code = safe_pow3(code, 2.4 / 2.2);
+            }
         } else if (uDisplayMode == 2) {
-            vec3 lin709 = safe_pow3(code, 2.4);
+            // P3 canvas: decode with the output's own EOTF, transform linear
+            // light once, re-encode with the display target (pure 2.2)
+            vec3 lin709 = safe_pow3(code, out_gamma);
             vec3 linP3 = M_709_TO_P3 * lin709;
             code = safe_pow3(clamp(linP3, 0.0, 1.0), 1.0 / 2.2);
         }

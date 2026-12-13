@@ -72,6 +72,19 @@ def read_chart(data: bytes, core: int = K.HEADER + K.PAYLOAD):
     return dict(match=match, patches=list(struct.unpack_from("<48I", b, 16)))
 
 
+def round_half_up(value: float) -> int:
+    """``conv.c conv_round``: non-negative half-up (never Python's banker's rounding).
+
+    The header stores ``round(100 * dE)`` and the match uses the same rounding;
+    at exact halves ``round()`` would round to even and disagree with the camera
+    by one unit (e.g. 0.025 -> 3 on the camera, 2 in Python).
+    """
+    value = float(value)
+    if not np.isfinite(value):
+        raise ValueError(f"cannot round non-finite {value!r}")
+    return int(np.floor(value + 0.5)) if value >= 0 else -int(np.floor(-value + 0.5))
+
+
 def chart_values(target_rgb, fit_rgb, mean_de) -> dict:
     """Target/fit display RGB (0..1) and the mean dE76 -> a chart dict."""
     def rgba(rgb):
@@ -84,7 +97,7 @@ def chart_values(target_rgb, fit_rgb, mean_de) -> dict:
 
 def match_percent(mean_de: float) -> int:
     """``jft.match_percent`` / native conv.c conv_pct."""
-    m100 = int(round(100 * mean_de))
+    m100 = round_half_up(100 * mean_de)
     tenth = (m100 * 6554 + 32768) >> 16
     return 0 if tenth >= 100 else 100 - tenth
 
@@ -104,7 +117,7 @@ def encode(payload: bytes, key, stats=(0.0, 0.0, 0.0), *, jfit_version: int = K.
     version = K.VERSION if axis == 1 else K.VERSION_WIDE
     head = HEADER_STRUCT.pack(K.MAGIC, version, K.HEADER, K.HEADER + K.PAYLOAD, sha[:8],
                               int(color), int(gamma), int(amount), int(matrix),
-                              int(jfit_version), *(int(round(100 * v)) for v in stats),
+                              int(jfit_version), *(round_half_up(100 * v) for v in stats),
                               fnv1a(payload), 0 if axis == 1 else axis)
     assert len(head) == K.HEADER
     core = head + payload
