@@ -52,9 +52,9 @@ def _fpsup_defaults_for_input_space(space_name: str | None) -> tuple[str, str, s
     fallback), never a silent Rec.709 substitution.
     """
     if not space_name or space_name == sampler.CAMERA_LINEAR:
-        return ("rec709", "gamma24",
-                "camera-linear has no fp L enum: rec709/gamma24 is the identification "
-                "label only; the fitted target still used camera-linear")
+        # Camera Linear is the camera menu's Rec.709 + Linear (no matrix, no curve):
+        # an expressible pair, not a relabel to 2.4.
+        return ("rec709", "linear", None)
     if "/" in space_name:
         fpsup_space, fpsup_gamma = space_name.split("/", 1)
         try:
@@ -151,7 +151,8 @@ def cmd_fit(args) -> int:
             profile=args.profile, seed=args.seed, objective_version=args.objective,
             input_space=args.input_space, color_matrix=args.color_matrix,
             source_output=args.source_output or sampler.default_source_output(cube)[0],
-            isp_output=args.isp_output, input_range=args.input_range,
+            isp_output=args.isp_output or (exporting.CAMERA_OUTPUT if args.export_sd else None),
+            input_range=args.input_range,
             samples=args.samples, adam=args.adam, lbfgs=args.lbfgs,
             sample_tokens=tuple(f"img{i}" for i in range(len(images)))
             if args.profile == "adaptive" and images else ())
@@ -253,10 +254,10 @@ def _export_sd(jft: Path, cube_path, out: Path, stem: str, *,
                color_matrix: str = "off",
                input_range: str = "unit",
                source_output: str = "srgb-g22",
-               isp_output: str = "srgb-g22",
+               isp_output: str = exporting.CAMERA_OUTPUT,
                source_input_space: str | None = None,
                source_color_matrix: str | None = None,
-               package: str = "auto",
+               package: str = "camera",
                no_chart: bool = False,
                fit_input_range: str | None = None) -> None:
     """Re-export an already written JFT through the shared package builder."""
@@ -411,7 +412,7 @@ def cmd_export_sd(args) -> int:
     # resolved values the API and the fit path use.  ``--input-space`` is the
     # camera enum label; ``--source-input-space`` is the Studio transform.
     eval_space = args.source_input_space
-    if eval_space:
+    if eval_space and eval_space != sampler.CAMERA_LINEAR:
         try:
             colorspace.resolve_space(eval_space)
         except ValueError:
@@ -437,9 +438,7 @@ def cmd_export_sd(args) -> int:
             axis=parsed["axis"], hash_name=args.hash_name, require_score=True)
     except exporting.ExportRejected as exc:
         if exc.status == 409:
-            print(f"refusing camera package: {exc.message}\n"
-                  "The Studio package (--package studio) carries the same scored JFT and a "
-                  "Studio cube, without a camera auto-rebuild claim.", file=sys.stderr)
+            print(f"refusing camera package: {exc.message}", file=sys.stderr)
         else:
             print(f"error: {exc.message}", file=sys.stderr)
         return 1
@@ -453,7 +452,7 @@ def cmd_export_sd(args) -> int:
     print(f"JFT         {jft_out}")
     print(f"re-scored   ΔE76 {p['de76_mean']:.2f} / {p['de76_p95']:.2f} / {p['de76_max']:.2f} "
           f"match {p['match']}% (target {cube.source_sha256[:8]}, "
-          f"{built.delivery.delivered_output} -> {args.isp_output or colorspace.DEFAULT_OUTPUT})")
+          f"{built.delivery.delivered_output} -> {args.isp_output or exporting.CAMERA_OUTPUT})")
     check = _import_check(built.jft_bytes)
     if not check.get("accepted"):
         print(f"error: import_jft.py rejected the file: {check.get('error', 'rejected')}",
@@ -498,8 +497,8 @@ def main(argv=None) -> int:
     p.add_argument("--lbfgs", type=int, default=60)
     p.add_argument("--report", action="store_true", help="write report.html + report.json")
     p.add_argument("--png", action="store_true", help="also write the chart PNG (needs Pillow)")
-    p.add_argument("--export-sd", type=Path, help="also lay out the SD/Studio package")
-    p.add_argument("--package", choices=("auto", "camera", "studio"), default="auto")
+    p.add_argument("--export-sd", type=Path, help="also lay out the SD card fpSup/ package")
+    p.add_argument("--package", choices=("auto", "camera"), default="camera")
     p.add_argument("--hash-name", action="store_true", help="use legacy SHA-256 cache name instead of CAM1 camera identity")
     p.add_argument("--force", action="store_true")
     p.add_argument("--color", type=int, default=3, help="companion DNG color space index")
@@ -542,9 +541,10 @@ def main(argv=None) -> int:
                         "(default: unknown, so a remapped delivery is not camera-valid)")
     p.add_argument("--input-range", default="unit", help="FPSUP_INPUT_RANGE fallback when cube lacks tags")
     p.add_argument("--source-output", default=None)
-    p.add_argument("--isp-output", default=None)
-    p.add_argument("--package", choices=("auto", "camera", "studio"), default="auto",
-                   help="camera auto-rebuild package only when equivalent, otherwise studio")
+    p.add_argument("--isp-output", default=None,
+                   help="fit output encoding (default rec709-gamma24)")
+    p.add_argument("--package", choices=("auto", "camera"), default="camera",
+                   help="camera fpSup/ auto-rebuild package")
     p.add_argument("--hardware-params", action="store_true",
                    help="explicit unscored export: hardware-parameter JSON, no JFT")
     p.add_argument("--no-chart", action="store_true")

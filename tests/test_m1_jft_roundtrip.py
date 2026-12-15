@@ -159,11 +159,16 @@ def test_map_camera_enums_and_ensure_fpsup_comments():
         b"LUT_3D_SIZE 2\n"
         + b"0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
     )
+    # the author declares space+gamma but leaves matrix/range out: the camera
+    # would silently assume Off/fp, so the delivery declares what it actually
+    # used instead of relying on those defaults
     kept, meta2 = cube_io.ensure_fpsup_comments(tagged, title="ignored")
-    assert kept == tagged
-    assert meta2["modified"] is False
+    assert kept != tagged
+    assert b"# FPSUP_COLOR_MATRIX off" in kept
+    assert b"# FPSUP_INPUT_RANGE unit" in kept
+    assert meta2["modified"] is True
     assert (meta2["color"], meta2["gamma"], meta2["matrix"]) == (4, 3, 1)
-    assert meta2["is_fp_range"] is True  # missing FPSUP_INPUT_RANGE defaults to fp on plain 3D
+    assert meta2["is_fp_range"] is False
 
     # 3) Existing cube with BOM & missing tags -> inserted after BOM
     bom_cube = (

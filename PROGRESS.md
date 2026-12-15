@@ -507,3 +507,36 @@ without deleting them. Static contract: `tests/test_v2r7_ui_simplified.py`.
 | One fit method | removed the 采样模式 / 随机种子 / 目标函数 selectors; every page fit sends `profile=balanced`, `objective_version=v2`, `seed=302` (the CLI still reproduces `--profile legacy --objective v1`) | page request captured in Chrome: `{profile:"balanced", seed:302, objective_version:"v2"}`, result card shows “balanced 采样” |
 | Advanced fold | header `高级 ▾` toggles `body.advanced-on`; the Matrix/Curves/YCMAT/CKNEE/CEQ/YGAM panel, the stock Color-Mode library and the RAW decoder switches are hidden by default, the stage widens 636→992 px; preference kept in `localStorage` | Chrome: panels 隐藏/显示、stage 宽度、Tab 切换与曲线画布均正常，0 page error |
 | Compatibility | every advanced element stays in the DOM, so exports, looks and hardware editing are untouched; `test_m65_output` updated for the removed objective selector | non-browser: **320 passed / 2 skipped / 5 deselected** |
+
+## Camera-ready default delivery ✅ (2026-12-13)
+
+Symptom: an exported `.JFT` was not used by the fp L ("enable → it re-converts").
+Two causes: the page default produced a `studio/` package (2.2 target, which the
+camera's author contract rejects), and a Camera-Linear source was relabelled
+`rec709/gamma24` instead of the camera menu's real pair `Rec.709 + Linear`.
+Static/API contract: `tests/test_v2r8_camera_default.py`.
+
+| Item | Change | Verification |
+|---|---|---|
+| Camera-ready default | page source/fit output default to `rec709-gamma24`; an undeclared author output no longer drags the selector back to 2.2; "导出交付包" yields `fpSup/LUT/*.cube` + CAM1 JFT | Chrome click-through: camera package, `binding_equivalent=true`, cube tags `rec709/linear`, JFT key `(CAM1, 6, 3, 100, 0)` |
+| Camera Linear label | `_fpsup_defaults_for_input_space("camera-linear")` → `("rec709","linear")`; `selectedExportMetadata` writes `input_gamma=linear`; `exporting._same_input_space` treats `camera-linear` ≡ `linear-709` | enum test, input-transform equivalence (≤1e-5), end-to-end camera package |
+| Safety | `library/looks/sources/` (private saved LUT bytes) added to `.gitignore` | `git status` clean of it |
+
+Non-browser: **323 passed / 2 skipped / 5 deselected**. The fp L importer still
+accepts the package; real-camera cache hit is for the user to confirm
+(LUT strength must stay 100 %, and both folders copied).
+
+## Delivery is camera-only (2026-12-14)
+
+The page no longer offers a 2.2 delivery: the fit output is fixed to
+`rec709-gamma24`, the selector is gone, and `selectedIspOutput()` / the debug
+hook refuse anything else. 2.2-authored cubes still ship by setting the *source*
+output to `srgb-g22` (baked to 2.4, ≤8e-4). Old 2.2 looks warn on load and must
+be re-fitted + re-saved before a batch export can produce camera packages.
+Also fixed on the way: `syncOutputConfigUI` used the wrong compare-mode field
+(`isDirectCube`) so a transform switch never refreshed the direct-cube preview;
+the transform fingerprint now includes `input_range`.
+
+Non-browser: **324 passed / 2 skipped / 5 deselected**. Chrome: no `#ispOutput`,
+fixed label “Rec.709 / Gamma 2.4（固定）”, fit request carries
+`isp_output=rec709-gamma24`, export ZIP is `fpSup/` + `package=camera`.

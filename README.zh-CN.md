@@ -103,6 +103,8 @@ FPL_MAIN=/path/to/MAIN_c0000000.bin FPL_DATA=/path/to/DATA_c2f06a00.bin \
 
 `FPSUP_INPUT_RANGE` 属于有效输入变换：设为 `fp` 时，相机把普通 0..1 三维 LUT 按该 gamma 的 fp 范围读取（Gamma 2.4 下 0.5 灰变为 0.15025061），Linear 则经 4096 点 shaper。Studio 在拟合、预览、交付评分、批量导出、CLI 与网页中使用同一有效变换（`--input-range`、保存风格的 `source_config.fit_input_range`）；交付的 `.cube` 保持原文件，只有求值副本被重映射。若交付发生重映射而参考拟合用的是另一范围，绝不当作相机有效分数：`auto` 输出 `studio/` 并写入诚实的有效头部，显式 `camera` 返回 409。
 
+网页**只交付 Rec.709 / Gamma 2.4**（相机契约）：拟合输出固定，已移除 2.2 交付选项；点「导出交付包」直接得到 `fpSup/LUT/*.cube` + 可被 fp L 直接加载的 CAM1 `fpSup/LUTDATA/*.JFT`。2.2 作者的 LUT 仍可交付——把「源 LUT 输出」选为 `srgb-g22`，软件按 8e-4 预算烘焙到 2.4。Camera Linear 标为 **Rec.709 + Linear**（相机菜单同款），不再错标成 2.4。API/CLI 仍保留 2.2 作为显式选项，用于留档/兼容。
+
 2.2 交付是 **Studio 包**（`studio/<name>.cube` + 按交付定义评分的 `.JFT`），不是相机自动重建包；相机作者契约只接受 Rec.709 / Gamma 2.4 输出。包类型由服务端对最终字节做上游 `cube.py` + `library.author_settings` 解析后决定：细化到 65³ 以上、超过 16 MiB 或声明 2.2 都会拒绝（显式 `camera` 返回 409，`auto` 降级为 `studio/` 并记录原因）。
 
 新建拟合默认 **sRGB 原色、D65、纯 Gamma 2.2**（`srgb-g22`）；`rec709-gamma24` 和标准分段 `srgb` 仍可显式选择，旧 2.4 路径保留 C 对齐测试。源 LUT 输出与 ISP 输出分开（`--source-output` / `--isp-output`，网页有对应选择器），709/2.4 源只转换一次。Viewer 目标为纯 2.2，画布标签为 `srgb` 或 `display-p3`；Viewer 不参与拟合和导出。数值探针与 2.2 精度表见 `artifacts/ACCEPTANCE_ISP_V2_REPORT.md`。

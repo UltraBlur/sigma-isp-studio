@@ -47,8 +47,8 @@ const state = {
   view: 2,
   split: 0.5,
   displayMode: "srgb22",            // *effective* viewer mode ("srgb22" | "p3_22")
-  sourceOutput: "srgb-g22",         // the source LUT's declared output encoding
-  ispOutput: "srgb-g22",            // the fit output encoding (viewer + evaluation)
+  sourceOutput: "rec709-gamma24",   // the source LUT's declared output encoding
+  ispOutput: "rec709-gamma24",      // fixed: the camera delivery contract (2.2 removed)
   lastPackage: null,                // last package type returned by /api/export-sd
   fitInputRange: null,              // range the current fit used ("unit" | "fp")
   requestedDisplayMode: "srgb22",   // what the user asked for
@@ -205,26 +205,10 @@ function updateExportPathPreview() {
   const stem = safeCubeStem(nameInput.value);
   const isFp = el("cubeInputRange") && el("cubeInputRange").value === "fp";
   const jftTail = isFp ? "_fp.JFT" : ".JFT";
-  const nativeSource = el("cubeColorSpace") && el("cubeColorSpace").value === "camera-linear";
-  // The server decides the package from the shipped bytes; the preview can only
-  // promise fpSup/ when the fit output is the camera's Rec.709 / Gamma 2.4.
-  const cameraPossible = selectedIspOutput() === "rec709-gamma24";
-  const lastPackage = state.lastPackage;
-  const rows = [];
-  if (cameraPossible) {
-    rows.push(`<div><code>fpSup/LUT/${stem}.cube</code></div>`);
-    rows.push(`<div><code>fpSup/LUTDATA/&lt;cam1&gt;${jftTail}</code></div>`);
-    rows.push('<div class="meta">仅当交付输入定义与拟合目标一致时才生成相机包；否则服务端返回 studio/ 包</div>');
-  } else {
-    rows.push(`<div><code>studio/${stem}.cube</code></div>`);
-    rows.push(`<div><code>studio/&lt;cam1&gt;${jftTail}</code></div>`);
-    rows.push('<div class="meta">2.2 / 非等效定义只能导出 Studio 包，不会写入 fpSup/，相机不能自动重建</div>');
-  }
-  if (lastPackage) rows.push(`<div class="meta">上次实际包类型：${lastPackage}</div>`);
-  if (nativeSource) {
-    rows.push('<div class="meta">机内识别标签：rec709 / gamma24（camera-linear 无法在 fp L 枚举中表达；目标拟合仍按 camera-linear 计算）</div>');
-  }
-  preview.innerHTML = rows.join("");
+  preview.innerHTML = [
+    `<div><code>fpSup/LUT/${stem}.cube</code></div>`,
+    `<div><code>fpSup/LUTDATA/&lt;cam1&gt;${jftTail}</code></div>`,
+  ].join("");
 }
 
 // ------------------------------------------------------------------ hardware
@@ -3203,6 +3187,7 @@ function currentTransformFingerprint() {
     matrix: selectedFitColorMatrix(),
     source_output: selectedSourceOutput(),
     isp_output: selectedIspOutput(),
+    input_range: selectedFitInputRange(),
   });
 }
 
@@ -3291,7 +3276,7 @@ function exportRequestBody(requireScore) {
     source_output: selectedSourceOutput(),
     isp_output: selectedIspOutput(),
     // the range the reference fit used; a mismatch with the delivered cube
-    // means the score is not a camera score and the package degrades to studio/
+    // causes the server to refuse the camera export
     fit_input_range: state.fitInputRange || null,
     require_score: requireScore,
     ...meta,
@@ -3643,12 +3628,13 @@ function selectedFitInputRange() {
 
 function selectedSourceOutput() {
   const node = el("cubeSourceOutput");
-  return (node && node.value) || state.sourceOutput || "srgb-g22";
+  return (node && node.value) || state.sourceOutput || "rec709-gamma24";
 }
 
 function selectedIspOutput() {
-  const node = el("ispOutput");
-  state.ispOutput = (node && node.value) || state.ispOutput || "srgb-g22";
+  // Delivery is camera-only: Rec.709 / Gamma 2.4 (library.py author contract).
+  // 2.2-authored cubes are baked to 2.4; 2.2 is no longer a delivery target.
+  state.ispOutput = "rec709-gamma24";
   return state.ispOutput;
 }
 
@@ -3660,8 +3646,7 @@ function syncOutputConfigUI() {
   const src = selectedSourceOutput();
   const isp = selectedIspOutput();
   if (el("viewerTargetLabel")) {
-    el("viewerTargetLabel").textContent = isp === "rec709-gamma24"
-      ? "目标 Gamma 2.4（兼容）" : "目标 Gamma 2.2";
+    el("viewerTargetLabel").textContent = "目标 Gamma 2.4";
   }
   // the ROI/target and the viewer code space changed: old scores are invalid
   state.lastEvaluation = null;
@@ -3669,8 +3654,8 @@ function syncOutputConfigUI() {
   state.lastFitStats = null;
   const fitRes = el("fitResult");
   if (fitRes) { fitRes.hidden = true; fitRes.innerHTML = ""; }
-  if (el("fitMeta")) el("fitMeta").textContent = "编码已变更：旧拟合成绩失效，请重新拟合。";
-  if (el("exportMeta")) el("exportMeta").textContent = "编码已变更：旧导出成绩与评估已失效。";
+  if (el("fitMeta")) el("fitMeta").textContent = "编码已变更，需重新拟合";
+  if (el("exportMeta")) el("exportMeta").textContent = "编码已变更，评估已失效";
   if (el("cubeMeta")) {
     const meta = (el("cubeMeta").textContent || "").replace(/ · 输出 \S+ → \S+$/, "");
     el("cubeMeta").textContent = `${meta} · 输出 ${src} → ${isp}`;
@@ -3678,9 +3663,9 @@ function syncOutputConfigUI() {
   draw();
   state.thumbGen += 1;
   flushThumbnailQueue();
-  // the export layout depends on the fit output (camera layout vs studio/)
+  // update the export path preview
   updateExportPathPreview();
-  if (state.compareMode && state.compareMode.isDirectCube) {
+  if (state.compareMode && state.compareMode.isCubeDirect) {
     scheduleDirectCubeRefresh(120);
   }
 }
@@ -3695,7 +3680,8 @@ function selectedExportMetadata() {
     : matrixSelVal;
   return {
     input_space: isNative ? "rec709" : space,
-    input_gamma: isNative ? "gamma24" : gamma,
+    // Camera Linear is the camera menu's Rec.709 / Linear, not a 2.4 relabel
+    input_gamma: isNative ? "linear" : gamma,
     color_matrix: colorMatrix,
     input_range: el("cubeInputRange").value,
     override_metadata: state.cubeMetaEdited || Boolean(state.fitColorMatrix),
@@ -3714,7 +3700,9 @@ async function loadCube(file) {
   state.cube = info;
   state.cubeName = file.name;
   populateCubeColorControls(info);
-  if (info.source_output && el("cubeSourceOutput")) {
+  // honour a declared author output; an untagged cube keeps the camera-ready
+  // page default (rec709-gamma24) instead of being forced back to 2.2
+  if (info.source_output && info.source_output_declared !== false && el("cubeSourceOutput")) {
     el("cubeSourceOutput").value = info.source_output;
   }
   syncOutputConfigUI();
@@ -3764,7 +3752,7 @@ function setFitBtnLoading(loading) {
   const btn = el("fitBtn");
   const label = btn.querySelector(".btn-label");
   btn.classList.toggle("is-loading", loading);
-  if (label) label.textContent = loading ? "拟合中…" : "高精度拟合 → .JFT";
+  if (label) label.textContent = loading ? "拟合中…" : "拟合 → .JFT";
 }
 
 // One fitting method for the UI: the current balanced sampler + v2 objective.
@@ -3911,25 +3899,29 @@ async function exportSd(requireScore = true) {
     });
     download(await res.blob(), `sigma-isp-${exportStem}.zip`);
     const scoring = res.headers.get("X-Scoring") || "unscored";
-    const pkg = res.headers.get("X-Package") || "studio";
+    const targetStatus = res.headers.get("X-Target-Status") || "";
+    const isHwPreset = scoring !== "scored" && targetStatus === "no_reference_lut";
+    const pkg = res.headers.get("X-Package") || (isHwPreset ? "preset" : "camera");
     state.lastPackage = pkg;
     // the ZIP carries manifest.json; the numbers shown here are the same ones
     const meta = body;
     const defn = `(${meta.input_space} / ${meta.input_gamma} / ${meta.color_matrix} / ${meta.input_range})`;
-    const camera = pkg === "camera";
-    setStatus((camera
-      ? `已导出相机 SD 卡包 ${defn}：可把 fpSup/ 拷到卡根目录`
-      : `已导出 Studio 包 ${defn}：位于 studio/，相机不能自动重建，请勿放入 fpSup/`) +
-      (scoring === "scored" ? "" : " · 未评估"), "ok");
-    showToast(camera
-      ? `已导出相机 SD 卡包 (${exportStem})` + (scoring === "scored" ? "" : " · 未评估")
-      : `已导出 Studio 包 (${exportStem}) · 不写入 fpSup/` +
-        (scoring === "scored" ? "" : " · 未评估"),
-      camera ? "ok" : "warning", camera ? 2000 : 4200);
-    if (el("exportMeta")) {
-      el("exportMeta").textContent = camera
-        ? "相机包：fpSup/LUT + fpSup/LUTDATA，可直接拷卡"
-        : "Studio 包：studio/ 内为已烘焙目标的 cube + 按交付定义评分的 JFT；相机无法自动重建";
+    if (isHwPreset) {
+      setStatus(`已导出无评分硬件参数预设 ${defn} · 未评估`, "ok");
+      showToast(`已导出硬件参数预设 (${exportStem}) · 未评估`, "ok", 2400);
+      if (el("exportMeta")) {
+        el("exportMeta").textContent = "未评分硬件参数预设：无参考 LUT，不含 .JFT";
+      }
+    } else {
+      setStatus(
+        `已导出相机 SD 卡包 ${defn}：可把 fpSup/ 拷到卡根目录` +
+        (scoring === "scored" ? "" : " · 未评估"), "ok");
+      showToast(
+        `已导出相机 SD 卡包 (${exportStem})` + (scoring === "scored" ? "" : " · 未评估"),
+        "ok", 2000);
+      if (el("exportMeta")) {
+        el("exportMeta").textContent = "相机包：fpSup/LUT + fpSup/LUTDATA，可直接拷卡";
+      }
     }
     updateExportPathPreview();
     if (scoring !== "scored") renderEvaluation(null);
@@ -3946,14 +3938,14 @@ function updateExportAllLooksButtons(busy = false) {
   const leftBtn = el("exportAllLooksSdBtn");
   if (leftBtn) {
     leftBtn.disabled = disabled;
-    leftBtn.textContent = busy ? "正在打包导出…" : `导出全部风格到 SD (${count})`;
+    leftBtn.textContent = busy ? "打包中…" : `批量导出全部 SD (${count})`;
   }
   const stripBtn = el("stripExportAllBtn");
   if (stripBtn) {
     stripBtn.disabled = disabled;
     stripBtn.textContent = busy
       ? "打包中…"
-      : (count > 0 ? `导出全部 SD (${count})` : "导出全部 SD");
+      : (count > 0 ? `批量导出 SD (${count})` : "批量导出 SD");
   }
 }
 
@@ -3975,16 +3967,14 @@ async function exportAllLooksSd() {
     const filename = (m && m[1]) || (folder ? `${folder}.zip` : `sigma-fpl-sd-${ymd}.zip`);
     download(await res.blob(), filename);
     const cameras = Number(res.headers.get("X-Export-Camera") || 0);
-    const studios = Number(res.headers.get("X-Export-Studio") || 0);
     const presets = Number(res.headers.get("X-Export-Presets") || 0);
-    const mixed = cameras + studios + presets;
+    const mixed = cameras + presets;
     const mix = mixed > 0
-      ? `（相机包 ${cameras} · Studio 包 ${studios}` + (presets ? ` · 硬件预设 ${presets}` : "") + "）"
+      ? `（相机包 ${cameras}` + (presets ? ` · 硬件预设 ${presets}` : "") + "）"
       : "";
     const msg = `已导出 ${count} 支自定义风格到 ${filename}${mix}`;
     if (el("exportMeta")) {
-      el("exportMeta").textContent =
-        `${msg} · 仅相机包写入 fpSup/；Studio 包位于 studio/，不能机内自动重建`;
+      el("exportMeta").textContent = `${msg} · 相机包已写入 fpSup/`;
     }
     setStatus(msg, "ok");
     showToast(msg, "ok", 3600);
@@ -4223,7 +4213,6 @@ function initUI() {
   el("rawHighlightMode").addEventListener("change", onRawOptionChange);
   if (el("rawDecodeMode")) el("rawDecodeMode").addEventListener("change", onRawOptionChange);
   if (el("cubeSourceOutput")) el("cubeSourceOutput").addEventListener("change", syncOutputConfigUI);
-  if (el("ispOutput")) el("ispOutput").addEventListener("change", syncOutputConfigUI);
   if (el("rawExposureMode")) el("rawExposureMode").addEventListener("change", onRawOptionChange);
 
   el("cubeColorSpace").addEventListener("change", () => {
@@ -4264,8 +4253,8 @@ function initUI() {
     state.lastEvaluationKey = null;
     const fitRes = el("fitResult");
     if (fitRes) { fitRes.hidden = true; fitRes.innerHTML = ""; }
-    if (el("fitMeta")) el("fitMeta").textContent = "输入范围已变更：旧拟合成绩失效，请重新拟合。";
-    if (el("exportMeta")) el("exportMeta").textContent = "输入范围已变更：旧导出成绩与评估已失效。";
+    if (el("fitMeta")) el("fitMeta").textContent = "输入范围已变更，需重新拟合";
+    if (el("exportMeta")) el("exportMeta").textContent = "输入范围已变更，评估已失效";
     updateExportPathPreview();
   });
   if (el("exportName")) {
@@ -4289,7 +4278,7 @@ function initUI() {
 
   el("fitBtn").addEventListener("click", runFit);
   el("exportBtn").addEventListener("click", () => exportJft(true));
-  el("exportSdBtn").addEventListener("click", () => exportSd(true));
+  el("exportSdBtn").addEventListener("click", () => exportSd(Boolean(state.cubeToken)));
   if (el("exportUnscoredBtn")) {
     el("exportUnscoredBtn").addEventListener("click", () => exportJft(false));
   }
@@ -4591,7 +4580,7 @@ async function setCompareDirectCube(options = {}) {
   } finally {
     if (btn && !options.silent) {
       btn.disabled = !state.cubeToken;
-      btn.textContent = "设为 A 对比：原始 .cube 直套";
+      btn.textContent = "对比原 LUT";
     }
   }
 }
@@ -4668,7 +4657,7 @@ function updateStockModeSelectionUI() {
       cmpBtn.disabled = true;
       cmpBtn.classList.remove("active");
       cmpBtn.setAttribute("aria-pressed", "false");
-      cmpBtn.textContent = "设为分屏对比基准";
+      cmpBtn.textContent = "设为基准 A";
     }
     return;
   }
@@ -4678,7 +4667,7 @@ function updateStockModeSelectionUI() {
     const isComparingThis = Boolean(state.compareMode && state.compareMode.id === mode.id);
     cmpBtn.classList.toggle("active", isComparingThis);
     cmpBtn.setAttribute("aria-pressed", String(isComparingThis));
-    cmpBtn.textContent = isComparingThis ? "取消对比基准" : "设为分屏对比基准";
+    cmpBtn.textContent = isComparingThis ? "取消基准 A" : "设为基准 A";
   }
   if (keyBadge) keyBadge.textContent = `Key ${mode.isp_key}`;
   if (summaryEl) summaryEl.textContent = formatStockModeSummary(mode);
@@ -4764,15 +4753,12 @@ async function loadCustomLookIntoEditor(lookId) {
   state.lookSource = detail.source || "manual";
   clearCubeAssociation("已保存风格没有保留源 LUT 字节：导出将没有参考评分");
   const oldCfg = detail.source_config || {};
-  if (oldCfg.isp_output && el("ispOutput")) {
-    el("ispOutput").value = oldCfg.isp_output;
-  } else if (el("ispOutput") && !oldCfg.isp_output) {
-    // looks saved before M6.5 were fitted under the legacy 709/2.4 output
-    el("ispOutput").value = "rec709-gamma24";
-    showToast("旧风格未记录输出编码，按 legacy 709/2.4 解释", "warning", 3600);
-  }
   if (oldCfg.source_output && el("cubeSourceOutput")) {
     el("cubeSourceOutput").value = oldCfg.source_output;
+  }
+  if (oldCfg.isp_output === "srgb-g22") {
+    // delivery is fixed to 2.4 now; a 2.2 archive must be re-fitted to ship
+    showToast("该风格是 2.2 存档，已不能直接交付相机：请重新拟合并保存", "warning", 5200);
   }
   state.fitInputRange = oldCfg.fit_input_range || null;
   syncOutputConfigUI();
@@ -5360,11 +5346,11 @@ function setLookStripCollapsed(collapsed) {
   if (hdrBtn) {
     hdrBtn.classList.toggle("active", !state.lookStripCollapsed);
     hdrBtn.setAttribute("aria-expanded", String(!state.lookStripCollapsed));
-    hdrBtn.textContent = state.lookStripCollapsed ? "风格画廊 ▸" : "风格画廊 ▾";
+    hdrBtn.textContent = "画廊";
   }
   if (barBtn) {
     barBtn.setAttribute("aria-expanded", String(!state.lookStripCollapsed));
-    barBtn.textContent = state.lookStripCollapsed ? "展开 ▾" : "收起 ▴";
+    barBtn.textContent = state.lookStripCollapsed ? "▾" : "▴";
   }
   requestAnimationFrame(() => {
     syncSplitHandlePosition();
@@ -5840,7 +5826,7 @@ function setScopesCollapsed(collapsed) {
   if (headerBtn) {
     headerBtn.classList.toggle("active", !state.scopesCollapsed);
     headerBtn.setAttribute("aria-expanded", String(!state.scopesCollapsed));
-    headerBtn.textContent = state.scopesCollapsed ? "示波器 ▸" : "示波器 ▾";
+    headerBtn.textContent = "示波器";
   }
   requestAnimationFrame(() => {
     syncSplitHandlePosition();
@@ -5855,7 +5841,7 @@ function setAdvancedVisible(on) {
   if (btn) {
     btn.classList.toggle("active", state.advanced);
     btn.setAttribute("aria-expanded", String(state.advanced));
-    btn.textContent = state.advanced ? "高级 ▴" : "高级 ▾";
+    btn.textContent = "高级";
   }
   try {
     localStorage.setItem("sigma.advanced", state.advanced ? "1" : "0");
@@ -5986,7 +5972,14 @@ const ready = (async () => {
   syncOutputConfigUI();
   setStatus("就绪");
   const health = await api("/api/health").then((r) => r.json()).catch(() => null);
-  if (health) state.firmware = health.native_controls.available;
+  if (health) {
+    state.firmware = health.native_controls.available;
+    if (health.version) {
+      const tag = `v${health.version}`;
+      if (el("appVersion")) el("appVersion").textContent = tag;
+      document.title = `SIGMA ISP Studio ${tag}`;
+    }
+  }
   await Promise.all([fetchStockModes(), fetchLooks()]);
   setInterval(drawScopes, 350);
   drawScopes();
@@ -6049,9 +6042,12 @@ window.__sigma = {
   setDisplayMode(mode) { return setDisplayMode(mode); },
   getDisplayMode() { return state.displayMode; },
   setIspOutput(enc) {
-    if (!["srgb-g22", "rec709-gamma24"].includes(enc)) throw new Error("bad encoding");
+    // 2.2 delivery was removed; the hook only accepts the camera target so
+    // tests cannot quietly re-enable a non-shippable encoding.
+    if (enc !== "rec709-gamma24") {
+      throw new Error("2.2 delivery was removed; the fit output is rec709-gamma24");
+    }
     state.ispOutput = enc;
-    if (el("ispOutput")) el("ispOutput").value = enc;
     syncOutputConfigUI();
     return state.ispOutput;
   },

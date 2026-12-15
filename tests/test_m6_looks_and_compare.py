@@ -1055,7 +1055,6 @@ def test_browser_viewer_color_management_modes(tmp_path):
             lab_compat = [float(v) for v in compat_lab.replace("Lab ", "").split(",")]
             lab_default = [float(v) for v in pr_lab_srgb.replace("Lab ", "").split(",")]
             assert max(abs(a - b) for a, b in zip(lab_default, lab_compat)) <= 1.0
-            page.evaluate("() => window.__sigma.setIspOutput('srgb-g22')")
             page.evaluate("() => window.__sigma.setDisplayMode('p3_22')")
 
             # Eyedropper in p3_22 must still report the same Rec.709 RGB/Lab (within <= 1 code rounding)

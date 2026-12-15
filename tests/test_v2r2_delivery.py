@@ -28,51 +28,75 @@ def _ident_hw_payload():
 
 
 def test_cli_rescores_against_the_delivered_definition(tmp_path, capsys):
-    """R3: untagged identity -> delivered rec709/gamma24/off must drive the header."""
+    """R3: untagged identity -> mismatched definition is refused; matching 2.4 definition exports to fpSup/."""
     cube_path = tmp_path / "id.cube"
     cube_path.write_bytes(_identity_bytes())
-    hw, payload = _ident_hw_payload()
+    _, payload = _ident_hw_payload()
     jft = tmp_path / "look.JFT"
     jft.write_bytes(jft_codec.encode(payload, (bytes.fromhex("11" * 8), 3, 2, 100, 0)))
+    out_refused = tmp_path / "SD_REFUSED"
+    assert cli.main(["export-sd", str(jft), "--cube", str(cube_path), "--out", str(out_refused)]) == 1
+    assert "refusing camera package" in capsys.readouterr().err
+    assert not (out_refused / "studio").exists()
+    assert not (out_refused / "fpSup").exists()
+
     out = tmp_path / "SD"
-    assert cli.main(["export-sd", str(jft), "--cube", str(cube_path), "--out", str(out)]) == 0
+    assert cli.main(["export-sd", str(jft), "--cube", str(cube_path), "--out", str(out),
+                     "--color-matrix", "off", "--source-input-space", "rec709-gamma24",
+                     "--source-output", "rec709-gamma24", "--isp-output", "rec709-gamma24"]) == 0
     text = capsys.readouterr().out
-    assert "package     studio" in text and "binding_equivalent=False" in text
-    produced = next((out / "studio").glob("*.JFT"))
+    assert "package     camera" in text and "binding_equivalent=True" in text
+    produced = next((out / "fpSup" / "LUTDATA").glob("*.JFT"))
     parsed = jft_codec.decode(produced.read_bytes())
     # the acceptance reference for rec709-gamma24/off delivered scoring
     assert parsed["stats"] == pytest.approx((30.58, 36.60, 41.38), abs=0.011)
-    assert not (out / "fpSup" / "LUT").exists()
+    assert (out / "fpSup" / "LUT" / "id.cube").is_file()
+    assert not (out / "studio").exists()
 
 
-def test_studio_package_cube_round_trips_through_the_studio_parser(tmp_path):
+def test_camera_package_cube_round_trips_and_studio_package_is_rejected(tmp_path):
     client = _client()
     token = client.post("/api/cube", files={
         "file": ("id.cube", _identity_bytes(), "text/plain")}).json()["token"]
     hw = client.post("/api/fit", json={
-        "cube_token": token, "adam": 2, "lbfgs": 0}).json()["hw"]
+        "cube_token": token, "adam": 2, "lbfgs": 0,
+        "input_space": "rec709-gamma24", "color_matrix": "off",
+        "source_output": "srgb-g22", "isp_output": "rec709-gamma24"}).json()["hw"]
+    # 2.2 delivery is explicitly refused (no studio/ fallback)
+    refused = client.post("/api/export-sd", json={
+        "hw": hw, "chart": True, "cube_token": token, "cube_name": "id.cube",
+        "input_space": "rec709", "input_gamma": "gamma24", "color_matrix": "off",
+        "source_input_space": "rec709-gamma24", "source_color_matrix": "off",
+        "source_output": "rec709-gamma24", "isp_output": "srgb-g22"})
+    assert refused.status_code == 409
+    # explicit studio package option is no longer accepted
+    invalid_pkg = client.post("/api/export-sd", json={
+        "hw": hw, "chart": True, "cube_token": token, "cube_name": "id.cube",
+        "package": "studio"})
+    assert invalid_pkg.status_code == 422
+
     res = client.post("/api/export-sd", json={
         "hw": hw, "chart": True, "cube_token": token, "cube_name": "id.cube",
-        "source_output": "rec709-gamma24", "isp_output": "srgb-g22",
+        "input_space": "rec709", "input_gamma": "gamma24", "color_matrix": "off",
+        "source_input_space": "rec709-gamma24", "source_color_matrix": "off",
+        "source_output": "srgb-g22", "isp_output": "rec709-gamma24",
         "override_metadata": True})
     assert res.status_code == 200
-    assert res.headers["X-Package"] == "studio"
+    assert res.headers["X-Package"] == "camera"
     with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
         names = zf.namelist()
         cube_name = next(n for n in names if n.endswith(".cube"))
         cube_bytes = zf.read(cube_name)
-        jft_name = next(n for n in names if n.endswith(".JFT"))
         manifest = json.loads(zf.read("manifest.json"))
-    # Studio can re-read its own 2.2 output declaration
     again = client.post("/api/cube", files={"file": ("own.cube", cube_bytes, "text/plain")})
     assert again.status_code == 200, again.text
     parsed_cube = cube_io.Cube.parse(cube_bytes)
-    assert parsed_cube.metadata["output_gamma"] == "gamma22"
-    assert manifest["package"] == "studio" and manifest["camera_auto_rebuild"] is False
-    assert manifest["binding_equivalent"] is False
+    assert parsed_cube.metadata["output_gamma"] == "gamma24"
+    assert manifest["package"] == "camera" and manifest["camera_auto_rebuild"] is True
+    assert manifest["binding_equivalent"] is True
 
 
-def test_camera_package_is_refused_when_not_equivalent_and_offers_studio():
+def test_camera_package_is_refused_when_not_equivalent():
     client = _client()
     token = client.post("/api/cube", files={
         "file": ("id.cube", _identity_bytes(), "text/plain")}).json()["token"]
@@ -83,7 +107,7 @@ def test_camera_package_is_refused_when_not_equivalent_and_offers_studio():
     assert res.status_code == 409
     detail = res.json()["detail"]
     assert "camera auto-rebuild" in detail["error"]
-    assert detail["alternative"].startswith("package=studio")
+    assert "alternative" not in detail
 
 
 def test_camera_package_works_for_an_equivalent_24_definition():
@@ -126,14 +150,16 @@ def test_cli_delivered_header_and_jfc1_are_independently_reproducible(tmp_path):
     jft = tmp_path / "look.JFT"
     jft.write_bytes(jft_codec.encode(payload, (bytes.fromhex("11" * 8), 3, 2, 100, 0)))
     out = tmp_path / "SD"
-    assert cli.main(["export-sd", str(jft), "--cube", str(cube_path), "--out", str(out)]) == 0
-    shipped_cube = cube_io.Cube.parse((out / "studio" / "id.cube").read_bytes())
-    produced = next((out / "studio").glob("*.JFT"))
+    assert cli.main(["export-sd", str(jft), "--cube", str(cube_path), "--out", str(out),
+                     "--color-matrix", "off", "--source-input-space", "rec709-gamma24",
+                     "--source-output", "rec709-gamma24", "--isp-output", "rec709-gamma24"]) == 0
+    shipped_cube = cube_io.Cube.parse((out / "fpSup" / "LUT" / "id.cube").read_bytes())
+    produced = next((out / "fpSup" / "LUTDATA").glob("*.JFT"))
     parsed = jft_codec.decode(produced.read_bytes())
     # independent target: shipped cube, delivered definition rec709/gamma24 ->
-    # srgb-g22 (targets are read from the cube, not from evaluation.py)
+    # rec709-gamma24 (targets are read from the cube, not from evaluation.py)
     render = sampler.render_target(shipped_cube, checker.chart(), "rec709-gamma24", "off",
-                                   source_output="srgb-g22", isp_output="srgb-g22")
+                                   source_output="rec709-gamma24", isp_output="rec709-gamma24")
     assert parsed["stats"] == pytest.approx((30.58, 36.60, 41.38), abs=0.011)
     first_target = parsed["chart"]["patches"][0]
     q = np.floor(np.clip(render.codes[24], 0, 1) * 255 + 0.5).astype(int)

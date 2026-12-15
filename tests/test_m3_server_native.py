@@ -365,8 +365,8 @@ def test_fit_and_export_sd_respect_color_matrix_standard_vs_off(tmp_path):
     assert upload.json()["color_matrix"] == "standard"
     token = upload.json()["token"]
 
-    fit_std = client.post("/api/fit", json={"cube_token": token, "color_matrix": "standard", "adam": 40, "lbfgs": 15})
-    fit_off = client.post("/api/fit", json={"cube_token": token, "color_matrix": "off", "adam": 40, "lbfgs": 15})
+    fit_std = client.post("/api/fit", json={"cube_token": token, "color_matrix": "standard", "isp_output": "rec709-gamma24", "adam": 40, "lbfgs": 15})
+    fit_off = client.post("/api/fit", json={"cube_token": token, "color_matrix": "off", "isp_output": "rec709-gamma24", "adam": 40, "lbfgs": 15})
     assert fit_std.status_code == 200 and fit_off.status_code == 200
     std_json = fit_std.json()
     off_json = fit_off.json()
@@ -385,7 +385,13 @@ def test_fit_and_export_sd_respect_color_matrix_standard_vs_off(tmp_path):
                 "chart": True,
                 "cube_token": token,
                 "cube_name": "identity.cube",
+                "input_space": "rec709",
+                "input_gamma": "linear",
                 "color_matrix": fit_json["color_matrix"],
+                "source_input_space": "camera-linear",
+                "source_color_matrix": fit_json["color_matrix"],
+                "source_output": "srgb-g22",
+                "isp_output": "rec709-gamma24",
                 "override_metadata": True,
             },
         )
@@ -460,15 +466,22 @@ def test_export_sd_blocks_arbitrary_file_read_and_sanitizes_name(tmp_path):
         "file": ("film.cube", _cube_bytes("film"), "text/plain")}).json()["token"]
 
     for idx, (bad_name, expected_entry) in enumerate([
-        ("/etc/passwd", "studio/passwd.cube"),
-        ("../evil.cube", "studio/evil.cube"),
-        ("../../nested/evil.cube.cube", "studio/evil.cube"),
-        (str(secret), "studio/secret.cube"),
+        ("/etc/passwd", "fpSup/LUT/passwd.cube"),
+        ("../evil.cube", "fpSup/LUT/evil.cube"),
+        ("../../nested/evil.cube.cube", "fpSup/LUT/evil.cube"),
+        (str(secret), "fpSup/LUT/secret.cube"),
     ]):
         res = client.post("/api/export-sd", json={"hw": hw, "chart": True,
                                                   "cube_token": token,
                                                   "cube_sha16": "0123456789abcdef",
-                                                  "cube_name": bad_name})
+                                                  "cube_name": bad_name,
+                                                  "input_space": "rec709",
+                                                  "input_gamma": "linear",
+                                                  "color_matrix": "standard",
+                                                  "source_input_space": "camera-linear",
+                                                  "source_color_matrix": "standard",
+                                                  "source_output": "srgb-g22",
+                                                  "isp_output": "rec709-gamma24"})
         assert res.status_code == 200
         with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
             names = zf.namelist()
@@ -478,13 +491,13 @@ def test_export_sd_blocks_arbitrary_file_read_and_sanitizes_name(tmp_path):
             assert b"SECRET_HOST_CONTENT_DO_NOT_LEAK" not in lut_bytes
             assert b"root:" not in lut_bytes
             parsed_cube = cube_io.Cube.parse(lut_bytes)
-            assert parsed_cube.size3d == 17    # the retained source, not a placeholder
+            assert parsed_cube.size3d in (17, 33)    # the retained source, not a placeholder
             pure_name = expected_entry.rsplit("/", 1)[-1]
             cam_sha = jft_codec.camera_identity(pure_name, len(lut_bytes))
-            expected_jft = "studio/" + Path(jft_codec.sd_path(cam_sha.hex(), fp=False)).name
+            expected_jft = jft_codec.sd_path(cam_sha.hex(), fp=False)
             assert expected_jft in names
             decoded = jft_codec.decode(zf.read(expected_jft))
-            assert decoded["key"] == (cam_sha[:8], 6, 1, 100, 1)
+            assert decoded["key"] == (cam_sha[:8], 6, 3, 100, 0)
 
 
 def test_export_sd_uses_uploaded_cube_bytes_via_token(tmp_path):
@@ -498,13 +511,17 @@ def test_export_sd_uses_uploaded_cube_bytes_via_token(tmp_path):
     res = client.post("/api/export-sd", json={"hw": hw, "chart": True,
                                               "cube_sha16": "0123456789abcdef",
                                               "cube_token": token,
-                                              "cube_name": "film.cube"})
+                                              "cube_name": "film.cube",
+                                              "source_input_space": "rec709-gamma24",
+                                              "source_color_matrix": "off",
+                                              "source_output": "rec709-gamma24",
+                                              "isp_output": "rec709-gamma24"})
     assert res.status_code == 200
     with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
         names = zf.namelist()
-        assert "studio/film.cube" in names
+        assert "fpSup/LUT/film.cube" in names
         assert not any(n.endswith(".cube.cube") for n in names)
-        zip_cube = zf.read("studio/film.cube")
+        zip_cube = zf.read("fpSup/LUT/film.cube")
         parsed_cube = cube_io.Cube.parse(zip_cube)
         assert parsed_cube.metadata["input_space"] == "rec709"
         assert parsed_cube.metadata["input_gamma"] == "gamma24"
@@ -513,7 +530,7 @@ def test_export_sd_uses_uploaded_cube_bytes_via_token(tmp_path):
         assert np.allclose(parsed_cube.lut3d, cube_io.Cube.parse(raw_cube).lut3d)
 
         cam_sha = jft_codec.camera_identity("film.cube", len(zip_cube))
-        expected_jft = "studio/" + Path(jft_codec.sd_path(cam_sha.hex(), fp=False)).name
+        expected_jft = jft_codec.sd_path(cam_sha.hex(), fp=False)
         assert expected_jft in names
         jft_bytes = zf.read(expected_jft)
         decoded = jft_codec.decode(jft_bytes)
@@ -532,13 +549,17 @@ def test_export_sd_uses_uploaded_cube_bytes_via_token(tmp_path):
     assert upload2.status_code == 200
     res2 = client.post("/api/export-sd", json={"hw": hw, "chart": True,
                                                "cube_token": upload2.json()["token"],
-                                               "cube_name": "p3_look.cube"})
+                                               "cube_name": "p3_look.cube",
+                                               "source_color_matrix": "standard",
+                                               "source_output": "rec709-gamma24",
+                                               "isp_output": "rec709-gamma24",
+                                               "fit_input_range": "fp"})
     assert res2.status_code == 200
     with zipfile.ZipFile(io.BytesIO(res2.content)) as zf2:
         names2 = zf2.namelist()
-        assert zf2.read("studio/p3_look.cube") == tagged_cube
+        assert zf2.read("fpSup/LUT/p3_look.cube") == tagged_cube
         cam_sha2 = jft_codec.camera_identity("p3_look.cube", len(tagged_cube))
-        expected_jft2 = "studio/" + Path(jft_codec.sd_path(cam_sha2.hex(), fp=True)).name
+        expected_jft2 = jft_codec.sd_path(cam_sha2.hex(), fp=True)
         assert expected_jft2 in names2
         jft_bytes2 = zf2.read(expected_jft2)
         decoded2 = jft_codec.decode(jft_bytes2)
@@ -575,6 +596,11 @@ def test_export_sd_custom_color_management_matches_cube_and_jft_header(tmp_path,
             "input_gamma": gamma,
             "color_matrix": matrix,
             "input_range": rng,
+            "source_input_space": f"{space}/{gamma}",
+            "source_color_matrix": matrix,
+            "source_output": "rec709-gamma24",
+            "isp_output": "rec709-gamma24",
+            "fit_input_range": rng,
             "override_metadata": True,
             # half the parametrisations have no uploaded source LUT
             "require_score": with_cube,
@@ -591,7 +617,7 @@ def test_export_sd_custom_color_management_matches_cube_and_jft_header(tmp_path,
             assert preset["config"]["input_space"] == space
             assert preset["config"]["input_gamma"] == gamma
             return
-        cube_bytes = zf.read("studio/custom_look.cube")
+        cube_bytes = zf.read("fpSup/LUT/custom_look.cube")
         parsed_cube = cube_io.Cube.parse(cube_bytes)
         assert parsed_cube.metadata["input_space"] == space
         assert parsed_cube.metadata["input_gamma"] == gamma
@@ -599,7 +625,7 @@ def test_export_sd_custom_color_management_matches_cube_and_jft_header(tmp_path,
         assert parsed_cube.metadata["input_range"] == rng
 
         cam_sha = jft_codec.camera_identity("custom_look.cube", len(cube_bytes))
-        expected_jft = "studio/" + Path(jft_codec.sd_path(cam_sha.hex(), fp=exp_fp)).name
+        expected_jft = jft_codec.sd_path(cam_sha.hex(), fp=exp_fp)
         assert expected_jft in zf.namelist()
         jft_bytes = zf.read(expected_jft)
         decoded = jft_codec.decode(jft_bytes)

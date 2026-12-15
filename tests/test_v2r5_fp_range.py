@@ -177,19 +177,23 @@ def test_fp_export_is_scored_against_the_camera_reading():
     assert unit_stats[0] == pytest.approx(0.05, abs=0.02)
     assert jft_codec.match_percent(unit_stats[0]) == 99
 
-    fp = _export(client, token, hw, "fp")
+    # Without fit_input_range="fp", an fp export is explicitly refused (no studio/ fallback)
+    fp_refused = _export(client, token, hw, "fp")
+    assert fp_refused.status_code == 409, fp_refused.text
+    assert "fp" in json.dumps(fp_refused.json(), ensure_ascii=False).lower()
+
+    fp = _export(client, token, hw, "fp", fit_input_range="fp")
     assert fp.status_code == 200, fp.text
-    # the .JFT is the _fp cache, but the score must not pretend the unit target
-    assert fp.headers["X-Package"] == "studio"
+    assert fp.headers["X-Package"] == "camera"
     with zipfile.ZipFile(io.BytesIO(fp.content)) as zf:
         names = zf.namelist()
         fp_cube = zf.read(next(n for n in names if n.endswith(".cube")))
         fp_name = next(n for n in names if n.endswith(".JFT"))
         manifest = json.loads(zf.read("manifest.json"))
     assert fp_name.endswith("_fp.JFT")
-    assert not any(n.startswith("fpSup/") for n in names)
-    assert manifest["camera_auto_rebuild"] is False
-    assert "fp" in (manifest["camera_refusal"] or "").lower()
+    assert any(n.startswith("fpSup/LUT/") for n in names)
+    assert not any(n.startswith("studio/") for n in names)
+    assert manifest["camera_auto_rebuild"] is True
     fp_stats = jft_codec.decode(zf_read(fp.content, fp_name))["stats"]
 
     # independent: the upstream reader applies fp_range.finish to the shipped bytes
@@ -208,7 +212,7 @@ def test_fp_export_is_scored_against_the_camera_reading():
     assert fp_stats[0] == pytest.approx(46.59, abs=0.02)
     assert jft_codec.match_percent(float(de.mean())) == 0
 
-    # an explicit camera request for the remapped delivery is refused
+    # an explicit camera request without matching fit_input_range is also refused
     refused = _export(client, token, hw, "fp", package="camera")
     assert refused.status_code == 409, refused.text
     assert "fp" in json.dumps(refused.json(), ensure_ascii=False).lower()
@@ -259,9 +263,9 @@ def test_a_fp_delivery_without_a_matching_fit_is_never_camera_valid():
     # the fit is unit; the fp export claims a camera package -> refusal
     res = _export(client, token, fit["hw"], "fp", package="camera", fit_input_range="unit")
     assert res.status_code == 409
-    # and an unknown fit range is treated the same way
+    # and an unknown fit range is treated the same way (no studio/ downgrade)
     res = _export(client, token, fit["hw"], "fp", package="auto")
-    assert res.headers["X-Package"] == "studio"
+    assert res.status_code == 409
 
 
 # ------------------------------------------------------------------- CLI/Web
@@ -318,7 +322,7 @@ def test_shipped_bytes_stay_raw_while_the_score_uses_the_camera_copy():
     """The delivered file is never rewritten for fp; only the evaluation copy is."""
     client = _client()
     token, fit = _fit_identity(client)
-    res = _export(client, token, fit["hw"], "fp")
+    res = _export(client, token, fit["hw"], "fp", fit_input_range="fp")
     assert res.status_code == 200
     with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
         raw = zf.read(next(n for n in zf.namelist() if n.endswith(".cube")))
@@ -331,7 +335,9 @@ def test_shipped_bytes_stay_raw_while_the_score_uses_the_camera_copy():
 
 
 def test_linear_fp_delivery_uses_the_upstream_shaper():
-    """Linear + fp is a 4096-point shaper, not a 3D range."""
+    """Linear + fp is a 4096-point shaper for scoring, and SD export refuses it explicitly."""
+    import base64
+
     client = _client()
     token = client.post("/api/cube", files={
         "file": ("id.cube", _identity_raw(), "text/plain")}).json()["token"]
@@ -342,17 +348,19 @@ def test_linear_fp_delivery_uses_the_upstream_shaper():
             "source_input_space": "linear-709", "source_color_matrix": "off",
             "source_output": "rec709-gamma24", "isp_output": "rec709-gamma24",
             "package": "auto"}
-    res = client.post("/api/export-sd", json=body)
+    sd_res = client.post("/api/export-sd", json=body)
+    assert sd_res.status_code == 409, sd_res.text
+
+    # Standalone JFT export still scores using the upstream 4096-point shaper
+    res = client.post("/api/export", json=body)
     assert res.status_code == 200, res.text
-    with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
-        names = zf.namelist()
-        raw = zf.read(next(n for n in names if n.endswith(".cube")))
-        jft_name = next(n for n in names if n.endswith(".JFT"))
-        stats = jft_codec.decode(zf.read(jft_name))["stats"]
-    assert jft_name.endswith("_fp.JFT")
+    stats = jft_codec.decode(base64.b64decode(res.json()["jft"]))["stats"]
+    raw_tagged, _ = cube_io.ensure_fpsup_comments(
+        _identity_raw(), title="lin", input_space="rec709", input_gamma="linear",
+        color_matrix="off", input_range="fp", override_metadata=True)
     with _upstream() as (upstream_cube, fp_range):
-        assert fp_range.fp(fp_range.head_word(raw), 0) is True
-        effective = upstream_cube.Cube.parse(fp_range.finish(raw, "linear").encode())
+        assert fp_range.fp(fp_range.head_word(raw_tagged), 0) is True
+        effective = upstream_cube.Cube.parse(fp_range.finish(raw_tagged, "linear").encode())
     assert len(effective.table1d) == 4096
     xs = checker.chart()
     code_in = sampler.cube_input(xs, "linear-709", "off")

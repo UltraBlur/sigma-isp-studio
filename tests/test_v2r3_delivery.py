@@ -75,7 +75,6 @@ def _sd_zip(res):
 #: expected values are the acceptance table's "independent recompute" column
 CASES = [
     ("rec709-gamma24", "rec709-gamma24", "rec709-gamma24", (30.58, 36.60, 41.38)),
-    ("rec709-gamma24", "srgb-g22", "srgb-g22", (27.68, 33.37, 37.58)),
     ("srgb-g22", "rec709-gamma24", "rec709-gamma24", (33.41, 40.16, 45.04)),
 ]
 
@@ -131,8 +130,8 @@ def _hw_to_json(obj):
 
 def test_pure_one_d_source_is_baked_and_scored_like_a_table():
     client = _client()
-    one_d = ('TITLE "one"\n# FPSUP_OUTPUT_COLOR_SPACE rec709\n'
-             '# FPSUP_OUTPUT_GAMMA gamma24\nLUT_1D_SIZE 3\n0 0 0\n0.5 0.5 0.5\n1 1 1\n')
+    one_d = ('TITLE "one"\n# FPSUP_OUTPUT_COLOR_SPACE srgb\n'
+             '# FPSUP_OUTPUT_GAMMA gamma22\nLUT_1D_SIZE 3\n0 0 0\n0.5 0.5 0.5\n1 1 1\n')
     token = client.post("/api/cube", files={
         "file": ("one.cube", one_d.encode(), "text/plain")}).json()["token"]
     identity = synth.identity_hardware()
@@ -142,7 +141,7 @@ def test_pure_one_d_source_is_baked_and_scored_like_a_table():
         "input_space": "rec709", "input_gamma": "gamma24",
         "color_matrix": "off", "input_range": "unit",
         "source_input_space": "rec709-gamma24", "source_color_matrix": "off",
-        "source_output": "rec709-gamma24", "isp_output": "srgb-g22"})
+        "source_output": "srgb-g22", "isp_output": "rec709-gamma24"})
     assert res.status_code == 200, res.text
     cube_bytes, jft_bytes, manifest, _ = _sd_zip(res)
     shipped = cube_io.Cube.parse(cube_bytes)
@@ -151,9 +150,25 @@ def test_pure_one_d_source_is_baked_and_scored_like_a_table():
     payload = K.payload(identity)
     independent, _, _fit = _independent_header(
         cube_bytes, input_space="rec709-gamma24", matrix="off",
-        shipped_output="srgb-g22", isp_output="srgb-g22", payload=payload)
-    assert tuple(parsed["stats"]) == pytest.approx((27.68, 33.37, 37.58), abs=0.011)
+        shipped_output="rec709-gamma24", isp_output="rec709-gamma24", payload=payload)
+    assert tuple(parsed["stats"]) == pytest.approx((33.41, 40.16, 45.04), abs=0.011)
     assert parsed["stats"][0] == pytest.approx(independent[0], abs=0.01)
+
+
+def test_web_sd_export_refuses_non_camera_22_output():
+    client = _client()
+    token = client.post("/api/cube", files={
+        "file": ("id.cube", _identity_bytes(), "text/plain")}).json()["token"]
+    identity = synth.identity_hardware()
+    res = client.post("/api/export-sd", json={
+        "hw": _hw_to_json(identity), "chart": True, "cube_token": token,
+        "cube_name": "id.cube",
+        "input_space": "rec709", "input_gamma": "gamma24",
+        "color_matrix": "off", "input_range": "unit",
+        "source_input_space": "rec709-gamma24", "source_color_matrix": "off",
+        "source_output": "rec709-gamma24", "isp_output": "srgb-g22"})
+    assert res.status_code == 409, res.text
+    assert "Gamma 2.4" in json.dumps(res.json(), ensure_ascii=False)
 
 
 # ---------------------------------------------------------------- P0-2 camera
@@ -179,20 +194,16 @@ def test_camera_refuses_bytes_the_upstream_library_rejects():
     assert "Rec.709" in text or "Gamma 2.4" in text or "gamma22" in text
 
     auto = client.post("/api/export-sd", json={**base, "package": "auto"})
-    assert auto.status_code == 200, auto.text
-    assert auto.headers["X-Package"] == "studio"
-    _, _, manifest, names = _sd_zip(auto)
-    assert manifest["package"] == "studio"
-    assert manifest["camera_auto_rebuild"] is False
-    assert manifest["camera_refusal"], "the downgrade reason must be recorded"
-    assert not any(n.startswith("fpSup/") for n in names)
+    assert auto.status_code == 409, auto.text
+    auto_text = json.dumps(auto.json()["detail"], ensure_ascii=False)
+    assert "Rec.709" in auto_text or "Gamma 2.4" in auto_text or "gamma22" in auto_text
 
 
 def test_camera_refuses_a_refined_grid_above_the_upstream_limit():
-    """A 17^3 identity reverse-converted to 2.4 refines to 68^3 (> the camera's 65)."""
+    """camera_compat rejects any cube whose LUT_3D_SIZE exceeds the camera's 65 limit."""
     raw = benchmarks.make("identity").to_text().encode()
     cube = cube_io.Cube.parse(raw)
-    baked = cube_io.bake_output_encoding(cube, "srgb-g22", "rec709-gamma24")
+    baked = cube_io.bake_output_encoding(cube, "srgb-g22", "rec709-gamma24", size=66)
     assert baked is not None and baked.size3d > 65
     ok, reason, detail = exporting.camera_compat(
         baked.to_text().encode(), isp_output="rec709-gamma24",
@@ -227,11 +238,13 @@ def test_choose_package_uses_the_upstream_verdict_not_only_the_scalar_flags():
     chosen, refusal = exporting.choose_package(
         "auto", binding_equivalent=True, isp_output="rec709-gamma24",
         camera_ok=False, camera_reason="upstream rejects the shipped bytes")
-    assert chosen == "studio" and refusal is None
+    assert chosen == "camera" and "upstream rejects" in refusal
     chosen, refusal = exporting.choose_package(
         "camera", binding_equivalent=True, isp_output="rec709-gamma24",
         camera_ok=False, camera_reason="upstream rejects the shipped bytes")
     assert chosen == "camera" and "upstream rejects" in refusal
+    with pytest.raises(ValueError, match="unknown package"):
+        exporting.choose_package("studio", binding_equivalent=True, isp_output="rec709-gamma24")
 
 
 def test_override_metadata_cannot_relabel_a_22_cube_into_a_camera_package():
@@ -271,25 +284,25 @@ def test_an_unserialisable_bake_is_a_422_not_a_500():
 
 
 def test_batch_look_export_scores_the_shipped_bytes(tmp_path, monkeypatch):
-    """P0-1 through the batch Look surface: the manifest equals the ZIP."""
+    """P0-1 through the batch Look surface: the manifest equals the ZIP (no studio/ fallback)."""
     monkeypatch.setenv("SIGMA_LOOKS_DIR", str(tmp_path / "looks"))
     client = _client()
     identity = synth.identity_hardware()
     token = client.post("/api/cube", files={
         "file": ("film.cube", _identity_bytes(), "text/plain")}).json()["token"]
     saved = client.post("/api/looks", json={
-        "name": "batch 22", "hw": _hw_to_json(identity), "source": "cube-fit",
+        "name": "batch 24", "hw": _hw_to_json(identity), "source": "cube-fit",
         "source_cube_name": "film.cube", "source_cube_token": token,
         "color_mgmt": {"input_space": "rec709", "input_gamma": "gamma24",
                        "color_matrix": "off", "input_range": "unit"},
         "source_config": {"input_space": "rec709-gamma24", "color_matrix": "off",
-                          "source_output": "rec709-gamma24",
-                          "isp_output": "srgb-g22"}})
+                          "source_output": "srgb-g22",
+                          "isp_output": "rec709-gamma24"}})
     assert saved.status_code == 200, saved.text
     res = client.post("/api/looks/export-sd")
     assert res.status_code == 200, res.text
-    assert res.headers["X-Export-Camera"] == "0"
-    assert res.headers["X-Export-Studio"] == "1"
+    assert res.headers["X-Export-Camera"] == "1"
+    assert "X-Export-Studio" not in res.headers
     with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
         names = zf.namelist()
         manifest = json.loads(zf.read(next(n for n in names if n.endswith("manifest.json"))))
@@ -299,17 +312,18 @@ def test_batch_look_export_scores_the_shipped_bytes(tmp_path, monkeypatch):
         stats = jft_codec.decode(zf.read(jft_name))["stats"]
         readme = zf.read(next(n for n in names if n.endswith("README.txt"))).decode()
     entry = manifest["looks"][0]
-    assert entry["package"] == "studio"
-    assert "/studio/" in "/" + entry["cube_path"]
-    assert manifest["packages"]["camera"] == 0 and manifest["packages"]["studio"] == 1
+    assert entry["package"] == "camera"
+    assert "/fpSup/LUT/" in "/" + entry["cube_path"]
+    assert not any("/studio/" in n for n in names)
+    assert manifest["packages"] == {"camera": 1, "hardware_preset": 0}
     independent, _, _fit = _independent_header(
         cube_bytes, input_space="rec709-gamma24", matrix="off",
-        shipped_output="srgb-g22", isp_output="srgb-g22",
+        shipped_output="rec709-gamma24", isp_output="rec709-gamma24",
         payload=K.payload(identity))
-    assert tuple(stats) == pytest.approx((27.68, 33.37, 37.58), abs=0.011)
+    assert tuple(stats) == pytest.approx((33.41, 40.16, 45.04), abs=0.011)
     assert entry["protocol"]["de76_mean"] == pytest.approx(independent[0], abs=1e-9)
-    assert "fpSup/" not in entry["cube_path"]
-    assert "Studio" in readme and "studio/" in readme
+    assert "fpSup/" in entry["cube_path"]
+    assert "Studio" not in readme and "studio/" not in readme
 
 
 def test_shipped_output_encoding_handles_undeclared_and_conflicting_tags():
@@ -336,7 +350,7 @@ def test_shipped_output_encoding_handles_undeclared_and_conflicting_tags():
     assert "srgb-g22" in why and "rec709-gamma24" in why
 
 
-def test_batch_mixed_packages_are_counted_and_labelled(tmp_path, monkeypatch):
+def test_batch_mixed_packages_are_counted_and_refuses_22_looks(tmp_path, monkeypatch):
     monkeypatch.setenv("SIGMA_LOOKS_DIR", str(tmp_path / "looks"))
     client = _client()
     identity = synth.identity_hardware()
@@ -352,16 +366,14 @@ def test_batch_mixed_packages_are_counted_and_labelled(tmp_path, monkeypatch):
                           "source_output": "rec709-gamma24",
                           "isp_output": "rec709-gamma24"}})
     assert cam.status_code == 200, cam.text
-    std = client.post("/api/looks", json={
-        **common, "name": "studio look",
-        "source_config": {"input_space": "rec709-gamma24", "color_matrix": "off",
-                          "source_output": "rec709-gamma24",
-                          "isp_output": "srgb-g22"}})
-    assert std.status_code == 200, std.text
+    preset = client.post("/api/looks", json={
+        "name": "manual preset", "hw": _hw_to_json(identity), "source": "manual"})
+    assert preset.status_code == 200, preset.text
     res = client.post("/api/looks/export-sd")
     assert res.status_code == 200, res.text
     assert res.headers["X-Export-Camera"] == "1"
-    assert res.headers["X-Export-Studio"] == "1"
+    assert res.headers["X-Export-Presets"] == "1"
+    assert "X-Export-Studio" not in res.headers
     assert res.headers["X-Package"] == "mixed"
     with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
         names = zf.namelist()
@@ -369,9 +381,21 @@ def test_batch_mixed_packages_are_counted_and_labelled(tmp_path, monkeypatch):
         readme = zf.read(next(n for n in names if n.endswith("README.txt"))).decode()
     by_name = {entry["name"]: entry for entry in manifest["looks"]}
     assert by_name["cam look"]["package"] == "camera"
-    assert by_name["studio look"]["package"] == "studio"
-    assert manifest["packages"] == {"camera": 1, "studio": 1, "hardware_preset": 0}
+    assert by_name["manual preset"]["kind"] == "hardware_preset"
+    assert manifest["packages"] == {"camera": 1, "hardware_preset": 1}
     assert any("/fpSup/LUT/" in n for n in names)
-    assert any("/studio/" in n for n in names)
-    assert "Studio 包" in readme and "相机包" in readme
-    assert "3. Studio 包位于 studio/" in readme or "Studio 包位于 studio/" in readme
+    assert any("/presets/" in n for n in names)
+    assert not any("/studio/" in n for n in names)
+    assert "相机包" in readme and "Studio" not in readme
+
+    # Adding a 2.2 look must make batch export fail explicitly instead of silently writing studio/
+    bad = client.post("/api/looks", json={
+        **common, "name": "bad 22 look",
+        "source_config": {"input_space": "rec709-gamma24", "color_matrix": "off",
+                          "source_output": "rec709-gamma24",
+                          "isp_output": "srgb-g22"}})
+    assert bad.status_code == 200, bad.text
+    refused = client.post("/api/looks/export-sd")
+    assert refused.status_code == 409
+    assert "bad 22 look" in refused.json()["detail"]
+    assert "无法导出为相机包" in refused.json()["detail"]

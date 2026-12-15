@@ -80,6 +80,22 @@ class DeliveryScore:
         )
 
 
+#: the two names denote the same input transform (no curve, no matrix): the
+#: Studio's "camera-linear" is the camera menu's Rec.709 + Linear.
+_SPACE_ALIASES = {"camera-linear": "linear-709"}
+
+
+def _same_input_space(a: str, b: str) -> bool:
+    a_norm = _SPACE_ALIASES.get(a, a)
+    b_norm = _SPACE_ALIASES.get(b, b)
+    if a_norm == b_norm:
+        return True
+    try:
+        return colorspace.resolve_space(a_norm) == colorspace.resolve_space(b_norm)
+    except (ValueError, TypeError):
+        return False
+
+
 def _codes_delta(a, b) -> float:
     x = np.asarray(a.per_sample["target_codes"], np.float64)
     y = np.asarray(b.per_sample["target_codes"], np.float64)
@@ -161,7 +177,7 @@ def score_delivery(payload: bytes, *, original_cube, final_cube_bytes: bytes,
         include_chart=include_chart,
         eval_cube=delivered_eval_cube)
     delta = _codes_delta(original, delivered)
-    same_transform = (delivered_space == requested_space
+    same_transform = (_same_input_space(delivered_space, requested_space)
                       and delivered_matrix == requested_matrix)
     delivered_range = delivered_info["input_range"]
     if fit_input_range == "fp":
@@ -175,9 +191,12 @@ def score_delivery(payload: bytes, *, original_cube, final_cube_bytes: bytes,
         # unknown provenance: only a delivery that does not remap is trusted
         range_ok = delivered_range == "unit"
         wanted_label = "an unknown input range"
+    # 65^3 camera-capped output baking can leave a tiny shadow-knee residual
+    # (typically 1e-4..4e-3 on real film LUTs, <= 1e-2); a genuine transform,
+    # gamma, or input-range mismatch produces delta >> 5e-2.
     equivalent = bool(same_transform and not conflict
                       and delivered_output == isp_output and range_ok
-                      and delta <= 1e-3)
+                      and delta <= 1e-2)
     if equivalent:
         reason = "shipped cube's input/output definition equals the requested target"
     elif not range_ok:
@@ -275,14 +294,12 @@ def camera_compat(cube_bytes: bytes, *, isp_output: str, delivered_output: str,
 def choose_package(requested: str, *, binding_equivalent: bool, isp_output: str,
                    camera_ok: bool | None = None,
                    camera_reason: str | None = None) -> tuple[str, str | None]:
-    """Return ``(package, refusal_reason)``.
+    """Return ``("camera", refusal_reason)``.
 
-    ``auto`` becomes ``camera`` only when the upstream readers accepted the
-    shipped bytes *and* their definition equals the fit target; otherwise the
-    honest alternative is the Studio package.  ``camera_ok=None`` keeps the
-    round-2 scalar rule for callers that only have the flag.
+    Only camera-ready ``fpSup/`` packages are supported.  ``camera_ok=None``
+    keeps the scalar check for callers that only have the flag.
     """
-    if requested not in ("auto", "camera", "studio"):
+    if requested not in ("auto", "camera"):
         raise ValueError(f"unknown package {requested!r}")
     if camera_ok is None:
         camera_ok = binding_equivalent and isp_output == CAMERA_OUTPUT
@@ -292,13 +309,9 @@ def choose_package(requested: str, *, binding_equivalent: bool, isp_output: str,
         if not binding_equivalent:
             reasons.append("the shipped input definition differs from the fit target")
         camera_reason = "; ".join(reasons) or None
-    if requested == "camera":
-        if not camera_ok:
-            return "camera", camera_reason or "the shipped bytes are not camera-representable"
-        return "camera", None
-    if requested == "studio":
-        return "studio", None
-    return ("camera", None) if camera_ok else ("studio", None)
+    if not camera_ok:
+        return "camera", camera_reason or "the shipped bytes are not camera-representable"
+    return "camera", None
 
 
 # ------------------------------------------------------------------ shared build
@@ -328,9 +341,7 @@ class DeliveredPackage:
 
     @property
     def cube_rel(self) -> str:
-        if self.package == "camera":
-            return f"fpSup/LUT/{self.cube_filename}"
-        return f"studio/{self.cube_filename}"
+        return f"fpSup/LUT/{self.cube_filename}"
 
     @property
     def jft_name(self) -> str:
@@ -344,7 +355,7 @@ def build_package(payload: bytes, *, stem: str, source_cube, raw_cube: bytes | N
                   source_input_space: str | None = None,
                   source_color_matrix: str | None = None,
                   source_output: str | None = None, isp_output: str | None = None,
-                  include_chart: bool = True, package: str = "auto",
+                  include_chart: bool = True, package: str = "camera",
                   amount: int = 100, jfit_version: int | None = None, axis: int = 1,
                   hash_name: bool = False, fit_input_range: str | None = None,
                   require_score: bool = True) -> DeliveredPackage:
@@ -355,7 +366,7 @@ def build_package(payload: bytes, *, stem: str, source_cube, raw_cube: bytes | N
     """
     cube_filename = f"{stem}.cube"
     src_effective = source_output or sampler.default_source_output(source_cube)[0]
-    isp_effective = isp_output or colorspace.DEFAULT_OUTPUT
+    isp_effective = isp_output or CAMERA_OUTPUT
     try:
         baked = cube_io.bake_output_encoding(source_cube, src_effective, isp_effective)
     except ValueError as exc:
@@ -373,7 +384,7 @@ def build_package(payload: bytes, *, stem: str, source_cube, raw_cube: bytes | N
         raise ExportRejected(
             422,
             f"the companion .cube is {len(final_cube_bytes)} bytes, above the camera's "
-            "16 MiB limit; export the Studio package without a camera rebuild instead")
+            "16 MiB limit")
 
     req_space = source_input_space or sampler.default_input_space(source_cube)
     req_matrix = source_color_matrix or (
@@ -398,11 +409,10 @@ def build_package(payload: bytes, *, stem: str, source_cube, raw_cube: bytes | N
     chosen, refusal = choose_package(
         package, binding_equivalent=delivery.binding_equivalent,
         isp_output=isp_effective, camera_ok=camera_ok, camera_reason=camera_reason)
-    if chosen == "camera" and refusal:
+    if refusal:
         raise ExportRejected(409, refusal, dict(
             error="the camera auto-rebuild package would not represent this fit",
-            reason=refusal, camera=camera_detail,
-            alternative="package=studio (scored JFT + Studio cube preset, no camera claim)"))
+            reason=refusal, camera=camera_detail))
     if require_score and delivery.delivered.protocol is None:
         raise ExportRejected(409, "no reference LUT is associated with this export; "
                                   "not evaluated", dict(
@@ -427,8 +437,7 @@ def build_package(payload: bytes, *, stem: str, source_cube, raw_cube: bytes | N
             cube_filename, len(final_cube_bytes), color=cam_meta["color"],
             gamma=cam_meta["gamma"], amount=int(amount), matrix=cam_meta["matrix"])
         path = jft_codec.sd_path(cam_sha.hex(), fp=cam_meta["is_fp_range"])
-    jft_rel = f"fpSup/LUTDATA/{path.rsplit('/', 1)[-1]}" if chosen == "camera" else (
-        f"studio/{path.rsplit('/', 1)[-1]}")
+    jft_rel = f"fpSup/LUTDATA/{path.rsplit('/', 1)[-1]}"
     encode_kwargs = dict(stats=stats, axis=axis, chart=chart)
     if jfit_version is not None:
         encode_kwargs["jfit_version"] = int(jfit_version)

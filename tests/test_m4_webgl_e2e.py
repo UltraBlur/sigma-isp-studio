@@ -184,13 +184,11 @@ def test_amount_zero_is_the_original(page):
     rng = np.random.default_rng(5)
     xs = rng.random((8 * 8, 3)).astype(np.float32)
     _push(page, hw, xs, 8, 8)
-    for encoding, gamma in (("srgb-g22", 2.2), ("rec709-gamma24", 2.4)):
-        page.evaluate("enc => window.__sigma.setIspOutput(enc)", encoding)
-        canvas = _canvas_rgba(page, 8, 8, amount=0.0)
-        original = np.clip(xs.reshape(8, 8, 3).astype(np.float64), 0, 1) ** (1 / gamma)
-        want = np.clip(np.floor(original * 255 + 0.5), 0, 255).astype(int)
-        assert np.abs(canvas[:, :, :3].astype(int) - want).max() <= 1, encoding
-    page.evaluate("() => window.__sigma.setIspOutput('srgb-g22')")
+    # the ISP output is fixed to Rec.709 / Gamma 2.4 (2.2 delivery removed)
+    canvas = _canvas_rgba(page, 8, 8, amount=0.0)
+    original = np.clip(xs.reshape(8, 8, 3).astype(np.float64), 0, 1) ** (1 / 2.4)
+    want = np.clip(np.floor(original * 255 + 0.5), 0, 255).astype(int)
+    assert np.abs(canvas[:, :, :3].astype(int) - want).max() <= 1
 
 
 def test_full_workflow_in_the_browser(page, server, tmp_path):
@@ -251,10 +249,8 @@ def test_sd_export_zip(page, server, tmp_path):
     cube_path.write_text("\n".join(lines) + "\n")
     page.set_input_files("#cubeFile", str(cube_path))
     page.wait_for_function("() => !document.getElementById('fitBtn').disabled", timeout=20000)
-    # the default output is 2.2 (Studio package); select an equivalent 2.4
-    # definition so this case exercises the camera auto-rebuild layout
+    # the page default is already the camera delivery (Rec.709 / Gamma 2.4)
     page.select_option("#cubeSourceOutput", "rec709-gamma24")
-    page.select_option("#ispOutput", "rec709-gamma24")
     page.click("#fitBtn")
     page.wait_for_function("() => document.getElementById('status').textContent.includes('拟合完成')",
                            timeout=180000)
@@ -277,22 +273,9 @@ def test_sd_export_zip(page, server, tmp_path):
         assert manifest["scoring"] == "scored"
         assert manifest["package"] == "camera"
 
-    # a 2.2 target must produce a Studio package, not an SD card pack
-    page.select_option("#ispOutput", "srgb-g22")
-    page.wait_for_function(
-        "() => document.getElementById('exportPathPreview').textContent.includes('studio/')",
-        timeout=15000)
-    with page.expect_download(timeout=120000) as download_studio:
-        page.click("#exportSdBtn")
-    studio_zip = tmp_path / "studio.zip"
-    download_studio.value.save_as(str(studio_zip))
-    with zipfile.ZipFile(studio_zip) as zf:
-        names = zf.namelist()
-        assert any(n.startswith("studio/") and n.endswith(".cube") for n in names)
-        assert not any(n.startswith("fpSup/") for n in names)
-        studio_manifest = json.loads(zf.read("manifest.json"))
-        assert studio_manifest["package"] == "studio"
-        assert studio_manifest["camera_auto_rebuild"] is False
+    # 2.2 delivery is gone from the page: no select, fixed camera target
+    assert page.query_selector_all("#ispOutput") == []
+    assert page.evaluate("() => window.__sigma.getIspOutput()") == "rec709-gamma24"
 
     # loading an independent JFT clears the source association; a scored export
     # is refused and the unscored path yields a hardware preset, never a zero JFT
@@ -517,7 +500,9 @@ def test_stale_fit_cannot_overwrite_after_a_transform_change(page, tmp_path):
     before = page.evaluate("() => window.__sigma.hwSummary().m2.slice()")
     fp_before = page.evaluate("() => window.__sigma.getTransformFingerprint()")
     page.click("#fitBtn")
-    page.evaluate("() => window.__sigma.setIspOutput('rec709-gamma24')")
+    # any transform change invalidates the in-flight fit (source output is the
+    # remaining user-facing transform switch now that the delivery is fixed)
+    page.evaluate("() => window.__sigma.setSourceOutput('srgb-g22')")
     fp_after = page.evaluate("() => window.__sigma.getTransformFingerprint()")
     assert fp_before != fp_after
     page.wait_for_function("() => !document.getElementById('fitBtn').disabled", timeout=180000)
@@ -527,8 +512,12 @@ def test_stale_fit_cannot_overwrite_after_a_transform_change(page, tmp_path):
     assert page.evaluate("() => window.__sigma.getIspOutput()") == "rec709-gamma24"
 
 
-def test_output_switch_refreshes_direct_cube_and_invalidates_scores(page, tmp_path):
-    """R5: switching encoding refreshes reference A and clears stale results."""
+def test_transform_switch_refreshes_direct_cube_and_invalidates_scores(page, tmp_path):
+    """R5: switching the source encoding refreshes reference A and clears old scores.
+
+    The delivery target itself is fixed to Rec.709 / Gamma 2.4 (2.2 removed), so
+    the remaining user-facing transform switch is the source LUT output.
+    """
     cube = benchmarks.make("identity")
     text = ("# FPSUP_INPUT_COLOR_SPACE rec709\n# FPSUP_INPUT_GAMMA gamma24\n"
             "# FPSUP_OUTPUT_COLOR_SPACE rec709\n# FPSUP_OUTPUT_GAMMA gamma24\n"
@@ -537,7 +526,7 @@ def test_output_switch_refreshes_direct_cube_and_invalidates_scores(page, tmp_pa
     path.write_text(text)
     page.set_input_files("#cubeFile", str(path))
     page.wait_for_function("() => !document.getElementById('cubeSourceOutput').disabled", timeout=20000)
-    assert page.evaluate("() => window.__sigma.getIspOutput()") == "srgb-g22"
+    assert page.evaluate("() => window.__sigma.getIspOutput()") == "rec709-gamma24"
     assert page.evaluate("() => document.getElementById('cubeSourceOutput').value") == "rec709-gamma24"
 
     page.click("#cubeDirectCompareBtn")
@@ -546,14 +535,13 @@ def test_output_switch_refreshes_direct_cube_and_invalidates_scores(page, tmp_pa
     fp_before = page.evaluate("() => window.__sigma.getTransformFingerprint()")
 
     with page.expect_request("**/api/cube/preview", timeout=30000) as request_info:
-        page.evaluate("() => window.__sigma.setIspOutput('rec709-gamma24')")
+        page.evaluate("() => window.__sigma.setSourceOutput('srgb-g22')")
     body = json.loads(request_info.value.post_data)
     assert body["isp_output"] == "rec709-gamma24"
-    assert body["source_output"] == "rec709-gamma24"
+    assert body["source_output"] == "srgb-g22"
     fp_after = page.evaluate("() => window.__sigma.getTransformFingerprint()")
     assert fp_before != fp_after
     assert page.evaluate("() => window.__sigma.getFitStats()") is None
     assert "编码已变更" in page.inner_text("#fitMeta")
     assert "编码已变更" in page.inner_text("#exportMeta")
     assert page.evaluate("() => window.__sigma.getCompareMode()?.isCubeDirect === true")
-    page.evaluate("() => window.__sigma.setIspOutput('srgb-g22')")

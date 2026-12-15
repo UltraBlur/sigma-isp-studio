@@ -107,23 +107,34 @@ def test_sd_export_bakes_the_companion_cube_to_the_target_encoding(tmp_path):
     from fitter import benchmarks
     client = _client()
     raw = _cube_bytes("identity")
-    source = cube_io.Cube.parse(raw)
     token = client.post("/api/cube", files={
         "file": ("id.cube", raw, "text/plain")}).json()["token"]
     hw = client.post("/api/fit", json={
         "cube_token": token, "adam": 2, "lbfgs": 0,
-        "source_output": "rec709-gamma24", "isp_output": "srgb-g22"}).json()["hw"]
+        "input_space": "rec709-gamma24", "color_matrix": "off",
+        "source_output": "srgb-g22", "isp_output": "rec709-gamma24"}).json()["hw"]
     res = client.post("/api/export-sd", json={
         "hw": hw, "chart": True, "cube_token": token, "cube_name": "baked.cube",
-        "source_output": "rec709-gamma24", "isp_output": "srgb-g22",
+        "input_space": "rec709", "input_gamma": "gamma24", "color_matrix": "off",
+        "source_input_space": "rec709-gamma24", "source_color_matrix": "off",
+        "source_output": "srgb-g22", "isp_output": "rec709-gamma24",
         "override_metadata": True})
-    assert res.status_code == 200
+    assert res.status_code == 200, res.text
+    assert res.headers["X-Package"] == "camera"
     with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
-        shipped = cube_io.Cube.parse(zf.read("studio/baked.cube"))
+        shipped = cube_io.Cube.parse(zf.read("fpSup/LUT/baked.cube"))
         manifest = __import__("json").loads(zf.read("manifest.json"))
     probes = np.linspace(0.0, 1.0, 257)[:, None].repeat(3, axis=1)
-    assert np.abs(shipped.apply(probes) - np.power(probes, 2.4 / 2.2)).max() <= 2e-3
-    assert shipped.metadata.get("output_space") == "srgb"
-    assert shipped.metadata.get("output_gamma") == "gamma22"
-    assert manifest["transform"]["source_output"] == "rec709-gamma24"
-    assert manifest["transform"]["isp_output"] == "srgb-g22"
+    assert np.abs(shipped.apply(probes) - np.power(probes, 2.2 / 2.4)).max() <= 2e-3
+    assert shipped.metadata.get("output_space") == "rec709"
+    assert shipped.metadata.get("output_gamma") == "gamma24"
+    assert manifest["transform"]["source_output"] == "srgb-g22"
+    assert manifest["transform"]["isp_output"] == "rec709-gamma24"
+
+    refused = client.post("/api/export-sd", json={
+        "hw": hw, "chart": True, "cube_token": token, "cube_name": "baked.cube",
+        "input_space": "rec709", "input_gamma": "gamma24", "color_matrix": "off",
+        "source_input_space": "rec709-gamma24", "source_color_matrix": "off",
+        "source_output": "rec709-gamma24", "isp_output": "srgb-g22",
+        "override_metadata": True})
+    assert refused.status_code == 409

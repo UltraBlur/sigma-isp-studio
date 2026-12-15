@@ -3,58 +3,57 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SIGMA ISP Studio</title>
-<link rel="stylesheet" href="style.css?v=20261213c">
+<title>SIGMA ISP Studio v1.0.0</title>
+<link rel="stylesheet" href="style.css?v=1.0.0">
 </head>
 <body>
 <header>
   <div class="brand">
     <b>SIGMA ISP Studio</b>
-    <span class="muted">fp / fp L · jfit.c chain · offline</span>
+    <span class="brand-version" id="appVersion">v1.0.0</span>
+    <span class="muted">fp / fp L</span>
   </div>
   <div class="compare-toolbar">
     <div class="views" role="group" aria-label="对比视图模式">
-      <button type="button" data-view="2" class="active">左右划像<span class="sr-only"> 分屏 Original | ISP</span></button>
-      <button type="button" data-view="8">上下划像</button>
-      <button type="button" data-view="9">并排双屏</button>
-      <button type="button" data-view="10">蝴蝶镜像</button>
+      <button type="button" data-view="2" class="active">左右<span class="sr-only"> 分屏 Original | ISP</span></button>
+      <button type="button" data-view="8">上下</button>
+      <button type="button" data-view="9">并排</button>
+      <button type="button" data-view="10">蝴蝶</button>
       <button type="button" data-view="0">单屏</button>
     </div>
     <div class="view-quick-actions">
-      <button type="button" id="swapAbBtn" class="btn-secondary mini-btn" title="交换参考基准 A 与当前编辑 B" disabled>交换 A/B</button>
-      <button type="button" id="holdCompareBtn" class="btn-secondary mini-btn" title="按住临时切到参考基准 A（松开恢复）">按住看 A</button>
+      <button type="button" id="swapAbBtn" class="btn-secondary mini-btn" title="交换 A/B" disabled>A/B</button>
+      <button type="button" id="holdCompareBtn" class="btn-secondary mini-btn" title="按住临时看 A">按住看 A</button>
     </div>
   </div>
   <div class="header-toggles">
     <div class="viewer-cs">
-      <span class="viewer-cs-label">画布色彩空间</span>
       <div class="segmented viewer-cs-seg seg-2" id="viewerCsSeg" role="group" aria-label="Viewer 色彩空间">
-        <button type="button" class="seg-btn active" data-display="srgb22" title="sRGB 原色画布，目标 Gamma 2.2">sRGB (2.2)</button>
-        <button type="button" class="seg-btn" data-display="p3_22" title="Display P3 画布，目标 Gamma 2.2">P3 (2.2)</button>
+        <button type="button" class="seg-btn active" data-display="srgb22">sRGB 2.2</button>
+        <button type="button" class="seg-btn" data-display="p3_22">P3 2.2</button>
       </div>
-      <span class="viewer-target-label" id="viewerTargetLabel">目标 Gamma 2.2</span>
+      <span class="viewer-target-label" id="viewerTargetLabel" hidden></span>
     </div>
-    <button type="button" id="toggleLookStripBtn" class="scopes-header-btn active" aria-expanded="true" title="折叠或展开顶部 Look 实时画廊">风格画廊 ▾</button>
-    <button type="button" id="toggleAdvancedBtn" class="scopes-header-btn" aria-expanded="false" title="显示或隐藏硬件管线（Matrix / Curves / YCMAT / CKNEE / CEQ / YGAM）、原厂预设库与 RAW 解码选项">高级 ▾</button>
-    <button type="button" id="toggleScopesBtn" class="scopes-header-btn active" aria-expanded="true" title="折叠或展开底部示波器">示波器 ▾</button>
+    <button type="button" id="toggleLookStripBtn" class="scopes-header-btn active" aria-expanded="true">画廊</button>
+    <button type="button" id="toggleAdvancedBtn" class="scopes-header-btn" aria-expanded="false">高级</button>
+    <button type="button" id="toggleScopesBtn" class="scopes-header-btn active" aria-expanded="true">示波器</button>
   </div>
   <div class="status" id="status">初始化…</div>
 </header>
 
-<section id="lookStrip" aria-label="Look 实时缩略图画廊">
+<section id="lookStrip" aria-label="风格画廊">
   <div class="look-strip-bar">
     <div class="look-strip-left">
-      <div class="segmented look-filter-seg seg-3" id="lookFilterSeg" role="group" aria-label="Look 分类筛选">
+      <div class="segmented look-filter-seg seg-3" id="lookFilterSeg" role="group" aria-label="风格筛选">
         <button type="button" class="seg-btn active" data-filter="all">全部</button>
-        <button type="button" class="seg-btn" data-filter="stock">fp L 原厂 (<span id="stockLookCount">0</span>)</button>
-        <button type="button" class="seg-btn" data-filter="custom">我的风格库 (<span id="customLookCount">0</span>)</button>
+        <button type="button" class="seg-btn" data-filter="stock">原厂 (<span id="stockLookCount">0</span>)</button>
+        <button type="button" class="seg-btn" data-filter="custom">我的 (<span id="customLookCount">0</span>)</button>
       </div>
-      <span class="look-strip-hint">单击载入 EDIT · REF 按钮 / 右键 / Shift+单击设为对比 A</span>
     </div>
     <div class="look-strip-actions">
-      <button type="button" id="saveLookBtn" class="btn-primary mini-btn" title="将当前参数保存到本地风格库">+ 保存当前到风格库</button>
-      <button type="button" id="stripExportAllBtn" class="btn-secondary mini-btn" disabled title="将我的风格库中全部自定义风格一键打包为带日期的 SD 卡 ZIP">导出全部 SD</button>
-      <button type="button" id="collapseLookStripBtn" class="btn-ghost mini-btn look-collapse-btn" aria-expanded="true" title="收起或展开 Look 画廊轨道">收起 ▴</button>
+      <button type="button" id="saveLookBtn" class="btn-secondary mini-btn">保存</button>
+      <button type="button" id="stripExportAllBtn" class="btn-secondary mini-btn" disabled>批量导出 SD</button>
+      <button type="button" id="collapseLookStripBtn" class="btn-ghost mini-btn look-collapse-btn" aria-expanded="true" title="收起画廊">▴</button>
     </div>
   </div>
   <div class="look-track" id="lookTrack" role="list"></div>
@@ -62,32 +61,29 @@
 
 <main>
   <aside id="flow">
-    <!-- 分组 01 · 素材输入（INPUT） -->
+    <!-- 素材 -->
     <section class="acc-group" data-group="input">
       <button type="button" class="acc-head" aria-expanded="true">
-        <span class="acc-num">01</span>
-        <span class="acc-title">素材输入</span>
-        <span class="acc-tag">INPUT</span>
+        <span class="acc-title">素材</span>
         <span class="acc-chevron" aria-hidden="true">▾</span>
       </button>
       <div class="acc-body">
         <label class="dropzone" id="sampleDropzone" for="sampleFile">
           <input type="file" id="sampleFile" class="dropzone-input" accept=".jpg,.jpeg,.png,.tif,.tiff,.dng,.DNG">
           <div class="dz-head">
-            <span class="dz-icon" aria-hidden="true">⇪</span>
-            <span class="dz-title">拖入或点击上传样张</span>
+            <span class="dz-title">载入样张</span>
+            <span class="dz-sub">DNG / TIFF / PNG / JPG</span>
           </div>
-          <span class="dz-sub">支持 DNG / 16-bit TIFF / PNG / JPEG</span>
           <span class="file-pill" id="sampleFilePill">内置 · 综合压力图</span>
         </label>
 
         <div class="segmented seg-4 test-seg" id="testSegmented" role="group" aria-label="内置测试图">
-          <button type="button" class="seg-btn active" data-test="stress">综合压力图</button>
+          <button type="button" class="seg-btn active" data-test="stress">综合压力</button>
           <button type="button" class="seg-btn" data-test="chart">24色卡</button>
           <button type="button" class="seg-btn" data-test="ramp">色轮</button>
           <button type="button" class="seg-btn" data-test="ramp2">灰阶</button>
         </div>
-        <button type="button" id="builtinDngBtn" class="btn-secondary btn-block builtin-dng-btn" hidden title="载入本地常驻实拍 DNG 测试图">常驻 DNG 测试图</button>
+        <button type="button" id="builtinDngBtn" class="btn-secondary btn-block builtin-dng-btn" hidden>常驻 DNG 测试图</button>
         <!-- 兼容旧选择器和 E2E 调用的隐藏联动控件 -->
         <select id="testImage" hidden aria-hidden="true">
           <option value="stress">综合压力测试图</option>
@@ -102,43 +98,42 @@
         <div class="sub-card" id="preControlCard">
           <div class="card-head">
             <div class="card-head-left">
-              <h3>DNG / 输入前置控制</h3>
-              <span class="tag-pill tag-preview">仅预览，不写入 .JFT</span>
+              <h3>前置预览</h3>
             </div>
-            <button type="button" id="resetPreBtn" class="btn-ghost mini-btn" title="重置 EV 与白平衡微调">重置</button>
+            <button type="button" id="resetPreBtn" class="btn-ghost mini-btn">重置</button>
           </div>
           <div class="slider pre-slider">
-            <span>曝光 EV</span>
+            <span>EV</span>
             <div class="range-wrap">
-              <input type="range" id="exposureEv" class="range-ev" min="-3.0" max="3.0" step="0.1" value="0" title="双击重置为 0.0 EV">
+              <input type="range" id="exposureEv" class="range-ev" min="-3.0" max="3.0" step="0.1" value="0" title="双击重置">
             </div>
             <output id="exposureOut">0.0 EV</output>
           </div>
           <div class="slider pre-slider">
-            <span>色温 W/C</span>
+            <span>色温</span>
             <div class="range-wrap">
-              <input type="range" id="wbTemp" class="range-temp" min="-100" max="100" step="1" value="0" title="双击重置为 0">
+              <input type="range" id="wbTemp" class="range-temp" min="-100" max="100" step="1" value="0" title="双击重置">
             </div>
             <output id="wbTempOut">0</output>
           </div>
           <div class="slider pre-slider">
-            <span>色调 G/M</span>
+            <span>色调</span>
             <div class="range-wrap">
-              <input type="range" id="wbTint" class="range-tint" min="-100" max="100" step="1" value="0" title="双击重置为 0">
+              <input type="range" id="wbTint" class="range-tint" min="-100" max="100" step="1" value="0" title="双击重置">
             </div>
             <output id="wbTintOut">0</output>
           </div>
           <div id="rawDecodeGroup" class="raw-decode advanced-only" hidden>
             <div class="field">
-              <label for="rawWbMode">RAW 解码 WB</label>
+              <label for="rawWbMode">RAW WB</label>
               <select id="rawWbMode" disabled>
                 <option value="camera">机身 WB</option>
                 <option value="auto">自动 WB</option>
-                <option value="none">无 WB (1,1,1,1)</option>
+                <option value="none">无 WB</option>
               </select>
             </div>
             <div class="field">
-              <label for="rawHighlightMode">高光模式</label>
+              <label for="rawHighlightMode">高光</label>
               <select id="rawHighlightMode" disabled>
                 <option value="clip">Clip</option>
                 <option value="blend">Blend</option>
@@ -148,17 +143,17 @@
             <div class="field">
               <label for="rawDecodeMode">解码路径</label>
               <select id="rawDecodeMode" disabled>
-                <option value="auto">Auto（保持兼容）</option>
-                <option value="color-managed">Color-managed（sRGB→cam_std）</option>
-                <option value="native">Native（无相机矩阵）</option>
+                <option value="auto">Auto</option>
+                <option value="color-managed">Color-managed</option>
+                <option value="native">Native</option>
               </select>
             </div>
             <div class="field">
               <label for="rawExposureMode">曝光策略</label>
               <select id="rawExposureMode" disabled>
-                <option value="auto">Auto（优先缩略图）</option>
-                <option value="thumb">内嵌预览对齐</option>
-                <option value="baseline">DNG BaselineExposure</option>
+                <option value="auto">Auto</option>
+                <option value="thumb">内嵌预览</option>
+                <option value="baseline">BaselineExposure</option>
                 <option value="none">不补偿</option>
               </select>
             </div>
@@ -167,22 +162,19 @@
       </div>
     </section>
 
-    <!-- 分组 02 · LUT 导入与拟合（LUT & FIT） -->
+    <!-- LUT 拟合 -->
     <section class="acc-group" data-group="fit">
       <button type="button" class="acc-head" aria-expanded="true">
-        <span class="acc-num">02</span>
-        <span class="acc-title">LUT 导入与拟合</span>
-        <span class="acc-tag">LUT &amp; FIT</span>
+        <span class="acc-title">LUT 拟合</span>
         <span class="acc-chevron" aria-hidden="true">▾</span>
       </button>
       <div class="acc-body">
         <label class="dropzone" id="cubeDropzone" for="cubeFile">
           <input type="file" id="cubeFile" class="dropzone-input" accept=".cube">
           <div class="dz-head">
-            <span class="dz-icon" aria-hidden="true">⊞</span>
-            <span class="dz-title">拖入或点击上传 .cube</span>
+            <span class="dz-title">载入 .cube</span>
+            <span class="dz-sub">3D / 1D Shaper</span>
           </div>
-          <span class="dz-sub">支持 3D LUT / 1D Shaper · 自动读取 FPSUP 元数据</span>
           <span class="file-pill is-empty" id="cubeFilePill">未载入 .cube</span>
         </label>
         <p class="meta" id="cubeMeta">未载入 LUT</p>
@@ -190,11 +182,11 @@
         <div class="import-row">
           <label class="btn-secondary file-btn" id="jftDropzone" for="jftFile">
             <input type="file" id="jftFile" class="dropzone-input" accept=".JFT,.jft">
-            <span>导入 .JFT 精修</span>
+            <span>导入 .JFT</span>
           </label>
           <label class="btn-secondary file-btn" id="calibDropzone" for="calibFile">
             <input type="file" id="calibFile" class="dropzone-input" accept=".json">
-            <span>传感器标定 .json</span>
+            <span>标定 .json</span>
           </label>
         </div>
         <p class="meta" id="importSubMeta" hidden></p>
@@ -202,8 +194,8 @@
         <div class="sub-card advanced-only" id="stockModesCard">
           <div class="card-head">
             <div class="card-head-left">
-              <h3>fp L 3.02 原厂 Color Mode 预设库</h3>
-              <span class="tag-pill" id="stockModeKeyBadge">固件检测中</span>
+              <h3>fp L 3.02 原厂预设</h3>
+              <span class="tag-pill" id="stockModeKeyBadge">检测中</span>
             </div>
           </div>
           <div class="field">
@@ -212,20 +204,19 @@
             </select>
           </div>
           <div class="stock-actions">
-            <button type="button" id="stockLoadBtn" class="btn-secondary" disabled>载入编辑</button>
-            <button type="button" id="stockCompareBtn" class="btn-ghost" disabled aria-pressed="false">设为分屏对比基准</button>
+            <button type="button" id="stockLoadBtn" class="btn-secondary" disabled>载入</button>
+            <button type="button" id="stockCompareBtn" class="btn-ghost" disabled aria-pressed="false">设为基准 A</button>
           </div>
-          <p class="meta stock-summary" id="stockModeSummary">正在读取 fp L 3.02 原厂固件表…</p>
+          <p class="meta stock-summary" id="stockModeSummary">读取固件表…</p>
         </div>
 
         <div class="color-mgmt">
           <div class="field">
             <div class="field-head">
-              <label for="cubeColorSpace">输入色域 (Color Space)</label>
-              <span class="help-tip" tabindex="0" data-tip="选择该 .cube 预期接收的色彩空间。常规 Rec.709 / sRGB LUT 选对应色域；相机直出 RAW 拟合选 Camera Linear；达芬奇 BMD Film LUT 选 Blackmagic Design。">?</span>
+              <label for="cubeColorSpace">输入色域</label>
             </div>
             <select id="cubeColorSpace">
-              <option value="camera-linear">相机原生直通 (Camera Linear)</option>
+              <option value="camera-linear">Camera Linear</option>
               <option value="rec709">Rec.709</option>
               <option value="srgb">sRGB</option>
               <option value="p3-d65">P3-D65</option>
@@ -238,8 +229,7 @@
           </div>
           <div class="field">
             <div class="field-head">
-              <label for="cubeInputGamma">输入曲线 (Gamma)</label>
-              <span class="help-tip" tabindex="0" data-tip="指定 LUT 输入端期望的传递曲线（如 Gamma 2.4、sRGB、Linear 或 BMD Film）。当输入色域为 Camera Linear 时自动禁用。">?</span>
+              <label for="cubeInputGamma">输入曲线</label>
             </div>
             <select id="cubeInputGamma" disabled>
               <option value="gamma24">Gamma 2.4</option>
@@ -255,18 +245,16 @@
             <div class="field">
               <div class="field-head">
                 <label for="cubeColorMatrix">基础矩阵</label>
-                <span class="help-tip" tabindex="0" data-tip="Standard：叠加 fp L 标准色彩矩阵，绝大多数常规 LUT 与真机推荐使用。OFF：仅用于机内 Color Mode OFF 拍的原始素材。">?</span>
               </div>
               <select id="cubeColorMatrix">
-                <option value="standard" selected>Standard（常规 LUT / 真机推荐）</option>
-                <option value="off">OFF（仅用于 Color Mode OFF 拍的素材）</option>
-                <option value="custom" hidden>Custom (内嵌)</option>
+                <option value="standard" selected>Standard</option>
+                <option value="off">OFF</option>
+                <option value="custom" hidden>Custom</option>
               </select>
             </div>
             <div class="field">
               <div class="field-head">
                 <label for="cubeInputRange">输入范围</label>
-                <span class="help-tip" tabindex="0" data-tip-align="right" data-tip="unit：标准 0.0–1.0 归一化输入范围（多数通用 .cube）。fp：SIGMA fp 扩展输入范围（带 FPSUP 元数据或 Log/BMD 流程）。">?</span>
               </div>
               <select id="cubeInputRange">
                 <option value="unit">unit</option>
@@ -278,50 +266,41 @@
             <div class="field">
               <div class="field-head">
                 <label for="cubeSourceOutput">源 LUT 输出</label>
-                <span class="help-tip" tabindex="0" data-tip="LUT 作者预期的输出编码。未声明时按项目默认 srgb-g22 解释并标注；明确为 709/2.4 的源须选 rec709-gamma24。">?</span>
               </div>
               <select id="cubeSourceOutput">
-                <option value="srgb-g22" selected>srgb-g22（纯 2.2）</option>
-                <option value="rec709-gamma24">rec709-gamma24（旧 709/2.4）</option>
-                <option value="srgb">srgb（标准分段）</option>
+                <option value="rec709-gamma24" selected>Rec.709 2.4</option>
+                <option value="srgb-g22">sRGB 2.2</option>
+                <option value="srgb">sRGB 分段</option>
               </select>
             </div>
             <div class="field">
               <div class="field-head">
-                <label for="ispOutput">拟合输出</label>
-                <span class="help-tip" tabindex="0" data-tip="ISP 链返回的码值如何解释。新建任务默认 srgb-g22（sRGB 原色、D65、纯 Gamma 2.2）；旧 709/2.4 仅作兼容重放。">?</span>
+                <label>交付输出</label>
               </div>
-              <select id="ispOutput">
-                <option value="srgb-g22" selected>srgb-g22（项目默认）</option>
-                <option value="rec709-gamma24">rec709-gamma24（兼容 2.4）</option>
-              </select>
+              <p class="meta fixed-output">Rec.709 / Gamma 2.4（固定）</p>
             </div>
           </div>
         </div>
 
         <div id="diag"></div>
 
-        <p class="meta fit-method-line" title="固定使用当前版本的方法：balanced 多分布训练集 + v2 目标函数（加权 base + CVaR 尾部 + 灰轴/肤色项），seed 302 可复现。旧的 legacy 基线/v1 仍可在 CLI 用 --profile legacy --objective v1 复现。">
-          拟合方法 <b>balanced + v2</b> · 多分布训练 + CVaR 尾部 + 灰轴/肤色
-        </p>
+        <p class="meta fit-method-line">balanced + v2</p>
 
         <button type="button" id="fitBtn" class="btn-primary btn-block" disabled>
           <span class="btn-spinner" aria-hidden="true"></span>
-          <span class="btn-label">高精度拟合 → .JFT</span>
+          <span class="btn-label">拟合 → .JFT</span>
         </button>
-        <button type="button" id="cubeDirectCompareBtn" class="btn-secondary btn-block" disabled title="将当前 .cube 按所选输入色域/曲线/Color Matrix 直接 3D 查表的结果设为对比基准 A，直观对比 3D LUT 原效与机内 ISP 拟合效果">设为 A 对比：原始 .cube 直套</button>
+        <button type="button" id="cubeDirectCompareBtn" class="btn-secondary btn-block" disabled>对比原 LUT</button>
         <div class="fit-result" id="fitResult" hidden></div>
-        <button type="button" id="fitSaveLookBtn" class="btn-secondary btn-block fit-save-btn" hidden>★ 保存到我的风格库</button>
+        <button type="button" id="fitSaveLookBtn" class="btn-secondary btn-block fit-save-btn" hidden>保存到风格库</button>
         <p class="meta" id="fitMeta"></p>
       </div>
     </section>
 
-    <!-- 分组 03 · 导出与机内预览（EXPORT） -->
+    <!-- 导出与机内 -->
     <section class="acc-group" data-group="export">
       <button type="button" class="acc-head" aria-expanded="true">
-        <span class="acc-num">03</span>
-        <span class="acc-title">导出与机内预览</span>
-        <span class="acc-tag">EXPORT</span>
+        <span class="acc-title">导出与机内</span>
         <span class="acc-chevron" aria-hidden="true">▾</span>
       </button>
       <div class="acc-body">
@@ -329,37 +308,35 @@
           <div class="field-head">
             <label for="exportName">导出名称</label>
             <div class="compliance-wrap">
-              <button type="button" id="fixComplianceBtn" class="btn-ghost mini-btn fix-compliance-btn" hidden title="将曲线限幅 ≤ 8190 并修正过窄色相步长以符合 fp L 3.02 导出要求">修正边界</button>
-              <span class="compliance-pill is-ok" id="complianceBadge" title="实时校验当前硬件表是否满足 fp L 3.02 限制">fp L 3.02 合规</span>
+              <button type="button" id="fixComplianceBtn" class="btn-ghost mini-btn fix-compliance-btn" hidden>修正边界</button>
+              <span class="compliance-pill is-ok" id="complianceBadge">fp L 3.02 合规</span>
             </div>
           </div>
-          <input type="text" id="exportName" class="text-input" value="studio" placeholder="输入导出名称（如 film）" spellcheck="false">
+          <input type="text" id="exportName" class="text-input" value="studio" placeholder="导出名称" spellcheck="false">
         </div>
 
         <div class="path-preview" id="exportPathPreview">
-          <div><code>studio/studio.cube</code></div>
-          <div><code>studio/&lt;cam1&gt;.JFT</code></div>
-          <div class="meta">2.2 / 非等效定义导出为 Studio 包，不写入 fpSup/</div>
+          <div><code>fpSup/LUT/studio.cube</code></div>
+          <div><code>fpSup/LUTDATA/&lt;cam1&gt;.JFT</code></div>
         </div>
 
         <div class="export-actions">
-          <button type="button" id="exportSdBtn" class="btn-primary">导出交付包 (ZIP)</button>
-          <button type="button" id="exportBtn" class="btn-secondary">仅导出 .JFT</button>
+          <button type="button" id="exportSdBtn" class="btn-primary">导出 SD (ZIP)</button>
+          <button type="button" id="exportBtn" class="btn-secondary">导出 .JFT</button>
         </div>
-        <button type="button" id="exportUnscoredBtn" class="btn-ghost btn-block" title="无参考 LUT 时导出仅含硬件参数的 .JFT；文件头为零占位，机内会显示 100%，不代表准确度">无评分导出（仅硬件参数）</button>
-        <button type="button" id="exportAllLooksSdBtn" class="btn-secondary btn-block export-all-btn" disabled title="将「我的风格库」中全部自定义风格导出为带日期文件夹的 SD 卡 ZIP 包">导出全部风格到 SD (0)</button>
+        <button type="button" id="exportUnscoredBtn" class="btn-ghost btn-block advanced-only">无评分硬件包</button>
+        <button type="button" id="exportAllLooksSdBtn" class="btn-secondary btn-block export-all-btn" disabled>批量导出全部 SD (0)</button>
         <p class="meta" id="exportMeta"></p>
 
         <div class="sub-card">
           <div class="card-head">
             <div class="card-head-left">
-              <h3>机内叠加预览 (fp L 新版 LUT)</h3>
-              <span class="tag-pill">仅模拟机内叠加</span>
+              <h3>机内叠加</h3>
             </div>
           </div>
           <div class="native-row">
             <label class="check"><input type="checkbox" id="nativeSaturation"> 饱和度</label>
-            <input type="range" id="saturationLevel" min="-5" max="5" step="1" value="0" disabled title="双击重置为 0（模拟机内 YCbCr 色度增益 0.50×~1.50×）">
+            <input type="range" id="saturationLevel" min="-5" max="5" step="1" value="0" disabled>
             <output id="saturationOut">0</output>
           </div>
           <div class="native-row">
@@ -381,12 +358,12 @@
   <section id="stage" class="is-fit">
     <div class="stage-toolbar" id="stageToolbar" role="toolbar" aria-label="视口控制">
       <div class="segmented stage-zoom-seg seg-3" id="zoomSeg" role="group" aria-label="视口缩放">
-        <button type="button" class="seg-btn active" data-zoom="fit">适配 (Fit)</button>
+        <button type="button" class="seg-btn active" data-zoom="fit">Fit</button>
         <button type="button" class="seg-btn" data-zoom="1">100%</button>
         <button type="button" class="seg-btn" data-zoom="2">200%</button>
       </div>
-      <span class="stage-zoom-pill" id="zoomReadout" title="当前视口缩放模式">Fit</span>
-      <button type="button" id="resetSplitBtn" class="btn-ghost mini-btn stage-split-reset" title="将分屏对比线重置为 50%">重置分屏 50%</button>
+      <span class="stage-zoom-pill" id="zoomReadout">Fit</span>
+      <button type="button" id="resetSplitBtn" class="btn-ghost mini-btn stage-split-reset">50%</button>
     </div>
 
     <div id="stageViewport" class="stage-viewport">
@@ -395,7 +372,7 @@
       </div>
     </div>
 
-    <div id="splitHandle" title="拖动改变分屏位置"></div>
+    <div id="splitHandle"></div>
     <div id="abCornerBadges" class="ab-corner-badges" hidden>
       <span id="abBadgeA" class="ab-pill ab-pill-a">A: Original</span>
       <span id="abBadgeB" class="ab-pill ab-pill-b">B: 当前 LUT</span>
@@ -438,25 +415,24 @@
     <div class="panel active" id="panel-matrix" data-module="matrix">
       <div class="panel-toolbar">
         <div class="panel-stage-info">
-          <span class="panel-stage-badge">01</span>
           <span class="panel-stage-title">色彩矩阵</span>
         </div>
         <div class="panel-actions">
-          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="matrix" title="按住临时对比直通（单位矩阵）">按住对比</button>
-          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="matrix" title="将 Matrix 恢复中性单位矩阵">重置本级</button>
+          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="matrix">按住对比</button>
+          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="matrix">重置</button>
         </div>
       </div>
       <div class="panel-subbar">
         <div class="segmented seg-2" id="matrixModeSeg" role="group" aria-label="矩阵数值模式">
           <button type="button" class="seg-btn active" data-matmode="q9">Q9 整数 (512=1.0)</button>
-          <button type="button" class="seg-btn" data-matmode="float">浮点增益 (1.000)</button>
+          <button type="button" class="seg-btn" data-matmode="float">浮点 (1.000)</button>
         </div>
       </div>
       <div class="panel-subbar matrix-preset-row">
-        <label class="check"><input type="checkbox" id="linkMat" checked> M1 = M2 (联锁)</label>
+        <label class="check"><input type="checkbox" id="linkMat" checked> M1 = M2</label>
         <div class="preset-btns">
-          <button type="button" id="matPresetIdentity" class="btn-secondary mini-btn">单位矩阵 (I)</button>
-          <button type="button" id="matPresetSigmaStd" class="btn-secondary mini-btn" title="按 inv(M709) @ CAM_TO_XYZ_STD 量化为 Q9 整数">SIGMA Standard 基线</button>
+          <button type="button" id="matPresetIdentity" class="btn-secondary mini-btn">单位矩阵</button>
+          <button type="button" id="matPresetSigmaStd" class="btn-secondary mini-btn">SIGMA Std</button>
         </div>
       </div>
       <div id="matrixInputs" class="matrix-groups"></div>
@@ -467,12 +443,11 @@
     <div class="panel" id="panel-curves" data-module="curves">
       <div class="panel-toolbar">
         <div class="panel-stage-info">
-          <span class="panel-stage-badge">02</span>
           <span class="panel-stage-title">RGB 曲线</span>
         </div>
         <div class="panel-actions">
-          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="curves" title="按住临时对比中性线性曲线">按住对比</button>
-          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="curves" title="重置全部 RGB 曲线为中性线性">重置本级</button>
+          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="curves">按住对比</button>
+          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="curves">重置</button>
         </div>
       </div>
       <div class="panel-subbar curves-bar">
@@ -488,43 +463,41 @@
           <option value="2">B</option>
           <option value="3">Master</option>
         </select>
-        <button type="button" id="curveFlat" class="btn-secondary mini-btn">拉直通道</button>
+        <button type="button" id="curveFlat" class="btn-secondary mini-btn">拉直</button>
       </div>
       <canvas id="curveCanvas" width="324" height="236"></canvas>
-      <p class="meta panel-hint">拖动 9 个控制点 · 双击控制点归位 · 单调非递减 2048 点表</p>
+      <p class="meta panel-hint">9-pt · 2048 表 · 双击归位</p>
     </div>
 
     <!-- 3. YCMAT -->
     <div class="panel" id="panel-ycmat" data-module="ycmat">
       <div class="panel-toolbar">
         <div class="panel-stage-info">
-          <span class="panel-stage-badge">03</span>
           <span class="panel-stage-title">亮度 / 色度矩阵</span>
         </div>
         <div class="panel-actions">
-          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="ycmat" title="按住临时对比 BT.601 中性矩阵">按住对比</button>
-          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="ycmat" title="将 YCMAT 恢复 BT.601 中性默认值">重置本级</button>
+          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="ycmat">按住对比</button>
+          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="ycmat">重置</button>
         </div>
       </div>
       <div id="ycmatSliders"></div>
-      <p class="meta panel-hint">Yr + Yg + Yb = 4096 (12-bit)；色度系数为 Q9。</p>
+      <p class="meta panel-hint">Yr + Yg + Yb = 4096 · 色度 Q9</p>
     </div>
 
     <!-- 4. CKNEE -->
     <div class="panel" id="panel-cknee" data-module="cknee">
       <div class="panel-toolbar">
         <div class="panel-stage-info">
-          <span class="panel-stage-badge">04</span>
           <span class="panel-stage-title">色度拐点保护</span>
         </div>
         <div class="panel-actions">
-          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="cknee" title="按住临时关闭 CKNEE">按住对比</button>
-          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="cknee" title="关闭并重置 CKNEE">重置本级</button>
+          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="cknee">按住对比</button>
+          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="cknee">重置</button>
         </div>
       </div>
       <div class="panel-subbar cknee-headbar">
-        <label class="check"><input type="checkbox" id="kneeOn"> CKNEE 开启</label>
-        <span class="hw-limit-tag">Knee ≤ 511 (0.499) · Slope ≤ 24 (1.50)</span>
+        <label class="check"><input type="checkbox" id="kneeOn"> 开启</label>
+        <span class="hw-limit-tag">Knee ≤ 511 · Slope ≤ 24</span>
       </div>
       <div id="kneeInputs"></div>
       <canvas id="kneeCanvas" width="324" height="162"></canvas>
@@ -534,19 +507,18 @@
     <div class="panel" id="panel-ceq" data-module="ceq">
       <div class="panel-toolbar">
         <div class="panel-stage-info">
-          <span class="panel-stage-badge">05</span>
           <span class="panel-stage-title">24 色相均衡器</span>
         </div>
         <div class="panel-actions">
-          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="ceq" title="按住临时对比直通">按住对比</button>
-          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="ceq" title="将 24 节点全部恢复中性">重置本级</button>
+          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="ceq">按住对比</button>
+          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="ceq">重置</button>
         </div>
       </div>
       <div class="panel-subbar ceq-controls">
         <div class="segmented seg-3" id="ceqModeSeg" role="group" aria-label="CEQ 调节模式">
-          <button type="button" class="seg-btn active" data-ceqmode="sat">饱和度 Sat</button>
-          <button type="button" class="seg-btn" data-ceqmode="hue">色相 Hue</button>
-          <button type="button" class="seg-btn" data-ceqmode="lum">明度 Lum</button>
+          <button type="button" class="seg-btn active" data-ceqmode="sat">Sat</button>
+          <button type="button" class="seg-btn" data-ceqmode="hue">Hue</button>
+          <button type="button" class="seg-btn" data-ceqmode="lum">Lum</button>
         </div>
         <select id="ceqMode" hidden aria-hidden="true">
           <option value="sat" selected>饱和度 Sat</option>
@@ -554,46 +526,45 @@
           <option value="lum">亮度 Lum</option>
         </select>
         <div class="segmented seg-2" id="ceqViewSeg" role="group" aria-label="CEQ 视图切换">
-          <button type="button" class="seg-btn active" data-ceqview="wheel">极坐标色环</button>
-          <button type="button" class="seg-btn" data-ceqview="curve">横向展开 (Hue vs X)</button>
+          <button type="button" class="seg-btn active" data-ceqview="wheel">极坐标</button>
+          <button type="button" class="seg-btn" data-ceqview="curve">展开</button>
         </div>
       </div>
       <canvas id="ceqCanvas" width="324" height="284"></canvas>
-      <div class="readout-bar" id="ceqReadout">悬停或拖动任意节点 · 双击节点归位中性</div>
-      <p class="meta" id="ceqMeta">拖动节点。相邻目标色相 &lt; 4.75° 时红线预警（相机插值会走长弧）。</p>
+      <div class="readout-bar" id="ceqReadout">拖动节点 · 双击归位</div>
+      <p class="meta" id="ceqMeta">24-pt CEQ · &lt;4.75° 预警</p>
     </div>
 
     <!-- 6. YGAM -->
     <div class="panel" id="panel-ygam" data-module="ygam">
       <div class="panel-toolbar">
         <div class="panel-stage-info">
-          <span class="panel-stage-badge">06</span>
           <span class="panel-stage-title">亮度影调</span>
         </div>
         <div class="panel-actions">
-          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="ygam" title="按住临时对比线性直通">按住对比</button>
-          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="ygam" title="重置为线性影调">重置本级</button>
+          <button type="button" class="btn-ghost mini-btn bypass-btn" data-bypass="ygam">按住对比</button>
+          <button type="button" class="btn-ghost mini-btn reset-module-btn" data-reset="ygam">重置</button>
         </div>
       </div>
       <div class="panel-subbar ygam-presets">
-        <button type="button" id="ygamPresetLinear" class="btn-secondary mini-btn">线性拉直</button>
-        <button type="button" id="ygamPresetSoftS" class="btn-secondary mini-btn">轻柔 S 曲线</button>
-        <button type="button" id="ygamPresetFilmLift" class="btn-secondary mini-btn">电影暗部微抬</button>
+        <button type="button" id="ygamPresetLinear" class="btn-secondary mini-btn">线性</button>
+        <button type="button" id="ygamPresetSoftS" class="btn-secondary mini-btn">轻柔 S</button>
+        <button type="button" id="ygamPresetFilmLift" class="btn-secondary mini-btn">暗部微抬</button>
       </div>
       <canvas id="ygamCanvas" width="324" height="236"></canvas>
-      <p class="meta panel-hint">17 节点最终亮度影调（12-bit 0..4095）· 双击节点归位。</p>
+      <p class="meta panel-hint">17-pt 12-bit YGAM · 双击归位</p>
     </div>
   </aside>
 </main>
 
 <section id="scopes">
-  <div class="scopes-resizer" id="scopesResizer" title="上下拖动调整示波器高度 (160px ~ 360px)">
+  <div class="scopes-resizer" id="scopesResizer" title="调整示波器高度">
     <span class="scopes-resizer-grip" aria-hidden="true"></span>
   </div>
   <div class="scope-card">
     <div class="scope-head">
       <h3>RGB 直方图</h3>
-      <span class="scope-badge scope-clip" id="histClipMeta" title="暗部 (≤1/255) 与高光 (≥254/255) 像素裁切占比">黑 0.0% · 白 0.0%</span>
+      <span class="scope-badge scope-clip" id="histClipMeta">黑 0.0% · 白 0.0%</span>
     </div>
     <div class="scope-body"><canvas id="hist" width="420" height="150"></canvas></div>
   </div>
@@ -626,6 +597,6 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script type="module" src="app.js?v=20261213c"></script>
+<script type="module" src="app.js?v=1.0.0"></script>
 </body>
 </html>

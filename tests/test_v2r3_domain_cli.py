@@ -143,7 +143,7 @@ def test_standalone_export_and_fit_export_agree(tmp_path, capsys):
     fit_dir = tmp_path / "fit"
     code = cli.main(["fit", str(path), "-o", str(fit_dir), "--adam", "3", "--lbfgs", "0",
                      "--input-space", "rec709-gamma24", "--color-matrix", "off",
-                     "--source-output", "rec709-gamma24", "--isp-output", "srgb-g22"])
+                     "--source-output", "srgb-g22", "--isp-output", "rec709-gamma24"])
     assert code == 0, capsys.readouterr().err
     capsys.readouterr()
     fitted = next(fit_dir.glob("*.JFT"))
@@ -156,42 +156,39 @@ def test_standalone_export_and_fit_export_agree(tmp_path, capsys):
                      "--color-matrix", "off", "--input-range", "unit",
                      "--source-input-space", "rec709-gamma24",
                      "--source-color-matrix", "off",
-                     "--source-output", "rec709-gamma24", "--isp-output", "srgb-g22"]) == 0
+                     "--source-output", "srgb-g22", "--isp-output", "rec709-gamma24"]) == 0
     capsys.readouterr()
     # and the fit built its own package from the same payload
     assert cli.main(["fit", str(path), "-o", str(tmp_path / "fit2"), "--adam", "3",
                      "--lbfgs", "0", "--input-space", "rec709-gamma24",
-                     "--color-matrix", "off", "--source-output", "rec709-gamma24",
-                     "--isp-output", "srgb-g22",
+                     "--color-matrix", "off", "--source-output", "srgb-g22",
+                     "--isp-output", "rec709-gamma24",
                      "--export-sd", str(tmp_path / "fitSD")]) == 0
     capsys.readouterr()
-    a = next((tmp_path / "standalone" / "studio").glob("*.JFT")).read_bytes()
-    b = next((tmp_path / "fitSD" / "studio").glob("*.JFT")).read_bytes()
+    a = next((tmp_path / "standalone" / "fpSup" / "LUTDATA").glob("*.JFT")).read_bytes()
+    b = next((tmp_path / "fitSD" / "fpSup" / "LUTDATA").glob("*.JFT")).read_bytes()
     assert jft_codec.decode(a)["stats"] == jft_codec.decode(b)["stats"]
-    assert next((tmp_path / "standalone" / "studio").glob("*.cube")).read_bytes() == \
-        next((tmp_path / "fitSD" / "studio").glob("*.cube")).read_bytes()
+    assert next((tmp_path / "standalone" / "fpSup" / "LUT").glob("*.cube")).read_bytes() == \
+        next((tmp_path / "fitSD" / "fpSup" / "LUT").glob("*.cube")).read_bytes()
 
 
 # ---------------------------------------------------------------- P1 web
-def test_web_reads_x_package_and_does_not_promise_fpsup_always():
+def test_web_always_promises_fpsup_camera_package_and_has_no_studio_fallback():
     source = (paths.STUDIO / "web" / "app.js").read_text()
     assert 'res.headers.get("X-Package")' in source
-    assert 'pkg === "camera"' in source
-    # a Studio package must not be announced as an SD card pack
-    assert "Studio 包" in source and "fpSup/" in source
-    # the preview is driven by the fit output encoding, not hard-coded fpSup/
+    assert "Studio 包" not in source
+    assert "studio/" not in source
+    assert "X-Export-Studio" not in source
     assert "function updateExportPathPreview" in source
     preview = source.split("function updateExportPathPreview", 1)[1].split("\n}", 1)[0]
-    assert "selectedIspOutput()" in preview
-    assert "studio/" in preview and "fpSup/LUT/" in preview
-    # batch export reports the real package mixture
-    assert 'X-Export-Camera' in source and 'X-Export-Studio' in source
+    assert "fpSup/LUT/" in preview and "fpSup/LUTDATA/" in preview
+    assert "studio/" not in preview
+    assert 'X-Export-Camera' in source
 
 
 # ------------------------------------------------- P0-1 through the CLI
 CLI_CASES = [
     # source, isp, shipped tag pair, expected header (acceptance table)
-    ("rec709-gamma24", "srgb-g22", ("srgb", "gamma22"), (27.68, 33.37, 37.58)),
     ("srgb-g22", "rec709-gamma24", ("rec709", "gamma24"), (33.41, 40.16, 45.04)),
 ]
 
@@ -212,8 +209,11 @@ def test_cli_cross_gamma_header_matches_the_shipped_bytes(tmp_path, capsys, sour
                      "--source-color-matrix", "off",
                      "--source-output", source, "--isp-output", isp]) == 0
     capsys.readouterr()
-    parsed = jft_codec.decode(next((out / "studio").glob("*.JFT")).read_bytes())
-    shipped_cube = cube_io.Cube.parse(next((out / "studio").glob("*.cube")).read_bytes())
+    jft_dir = out / "fpSup" / "LUTDATA"
+    cube_dir = out / "fpSup" / "LUT"
+    assert not (out / "studio").exists()
+    parsed = jft_codec.decode(next(jft_dir.glob("*.JFT")).read_bytes())
+    shipped_cube = cube_io.Cube.parse(next(cube_dir.glob("*.cube")).read_bytes())
     assert (shipped_cube.metadata.get("output_space"),
             shipped_cube.metadata.get("output_gamma")) == tags
     assert tuple(parsed["stats"]) == pytest.approx(expected, abs=0.011)

@@ -58,12 +58,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core import colorspace, cube_io, deltae, isp_numpy, isp_params as K, jft_codec, look_library, native_controls, stock_modes, upstream  # noqa: E402
+from core.version import __version__  # noqa: E402
 from fitter import config as fit_config, evaluation, exporting, optimizer, sampler  # noqa: E402
 
 WEB = ROOT / "web"
 MAX_UPLOAD = 96 * 1024 * 1024
 
-app = FastAPI(title="SIGMA ISP Studio", version="0.3.0")
+app = FastAPI(title="SIGMA ISP Studio", version=__version__)
 
 
 @app.middleware("http")
@@ -320,7 +321,7 @@ class ExportRequest(BaseModel):
     #: the range the reference fit used; ``None`` = unknown (a remapping
     #: delivery is then never presented as a camera-valid score)
     fit_input_range: Literal["unit", "fp"] | None = None
-    package: Literal["auto", "camera", "studio"] = "auto"
+    package: Literal["auto", "camera"] = "camera"
     require_score: bool = True
 
 
@@ -871,7 +872,7 @@ def _build_sd_look_files(
     isp_output: str | None = None,
     fit_input_range: str | None = None,
     require_score: bool = True,
-    package: str = "auto",
+    package: str = "camera",
 ) -> dict:
     """Build paired ``.cube`` + ``.JFT`` bytes and validate via ``import_jft.py``.
 
@@ -899,6 +900,11 @@ def _build_sd_look_files(
             include_chart=include_chart, package=package,
             amount=100, require_score=require_score)
     except exporting.ExportRejected as exc:
+        if look_label:
+            raise HTTPException(
+                exc.status,
+                f"{label_prefix}无法导出为相机包：{exc.message}",
+            ) from None
         detail = dict(exc.detail or {})
         detail.setdefault("error", f"{label_prefix}{exc.message}")
         raise HTTPException(exc.status, detail) from None
@@ -983,16 +989,12 @@ def export_sd(request: ExportRequest):
     ev = built["evaluation"]
     package = built["package"]
     delivery = built["delivery"]
-    if package == "camera":
-        cube_path = f"fpSup/LUT/{cube_filename}"
-        jft_path = cache_rel
-    else:
-        cube_path = f"studio/{cube_filename}"
-        jft_path = f"studio/{cache_name}"
+    cube_path = f"fpSup/LUT/{cube_filename}"
+    jft_path = cache_rel
     manifest = {
         "exported_at": datetime.now().isoformat(timespec="seconds"),
         "package": package,
-        "camera_auto_rebuild": package == "camera",
+        "camera_auto_rebuild": True,
         "cube": cube_path,
         "jft": jft_path,
         "scoring": built["scoring"],
@@ -1028,24 +1030,13 @@ def export_sd(request: ExportRequest):
             "input_range": built["cam_meta"]["input_range"],
         },
     }
-    if package == "camera":
-        readme = (
-            "Copy fpSup/ to the card root.\n"
-            f"LUT: {cube_path} ({len(final_cube_bytes)} bytes)\n"
-            f"JFT: {jft_path} (CAM1 direct cache; ready on SIGMA fp L 3.02 without re-conversion)\n"
-            f"scoring: {built['scoring']} (target_status={ev.target_status})\n"
-            "The shipped input definition equals the fit target "
-            f"(binding_equivalent={delivery.binding_equivalent}).\n")
-    else:
-        readme = (
-            "STUDIO PACKAGE - NOT a camera auto-rebuild package.\n"
-            f"cube: {cube_path} (Studio output declaration baked in)\n"
-            f"jft:  {jft_path} (scored with the shipped cube definition)\n"
-            f"scoring: {built['scoring']}, binding_equivalent={delivery.binding_equivalent}\n"
-            f"reason: {delivery.reason}\n"
-            "The camera's author contract only accepts Rec.709 / Gamma 2.4 output, so this\n"
-            "2.2 (or otherwise non-equivalent) definition cannot be re-converted by the camera.\n"
-            "Do not copy it into fpSup/ expecting an automatic rebuild.\n")
+    readme = (
+        "Copy fpSup/ to the card root.\n"
+        f"LUT: {cube_path} ({len(final_cube_bytes)} bytes)\n"
+        f"JFT: {jft_path} (CAM1 direct cache; ready on SIGMA fp L 3.02 without re-conversion)\n"
+        f"scoring: {built['scoring']} (target_status={ev.target_status})\n"
+        "The shipped input definition equals the fit target "
+        f"(binding_equivalent={delivery.binding_equivalent}).\n")
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(jft_path, built["jft_bytes"])
@@ -1256,24 +1247,30 @@ def export_all_looks_sd():
         input_range = str(cm.get("input_range") or "unit").strip() or "unit"
         fallback_note = None
         if input_space == "camera-linear":
-            # The camera enum cannot express "camera-linear": this is an
-            # identification label only. Keep it visible in the manifest.
-            fallback_note = "camera-linear relabelled rec709/gamma24 for the camera enum only"
+            # Camera Linear is the camera menu's Rec.709 + Linear (gamma=3),
+            # never rec709/gamma24.
             input_space = "rec709"
-            input_gamma = "gamma24"
+            input_gamma = "linear"
 
         source_bytes = look_library.get_source_cube(look)
         if source_bytes is not None:
             source_cube = cube_io.Cube.parse(source_bytes, path=str(look.get("source_cube_name") or stem))
             src_cfg = look.get("source_config") if isinstance(look.get("source_config"), dict) else {}
             src_space = src_cfg.get("input_space")
-            try:
-                colorspace.resolve_space(src_space)
-            except (ValueError, TypeError):
-                src_space = sampler.default_input_space(source_cube)
+            if src_space != "camera-linear":
+                try:
+                    colorspace.resolve_space(src_space)
+                except (ValueError, TypeError):
+                    src_space = sampler.default_input_space(source_cube)
             src_matrix = src_cfg.get("color_matrix")
             if src_matrix not in ("standard", "off"):
                 src_matrix = sampler.default_color_matrix(source_cube)
+            src_isp_output = src_cfg.get("isp_output") or exporting.CAMERA_OUTPUT
+            src_source_output = src_cfg.get("source_output") or None
+            if (src_source_output is None and not src_cfg.get("isp_output")
+                    and not sampler.default_source_output(source_cube)[1]):
+                # Legacy look without output config and untagged cube: treat as camera 2.4
+                src_source_output = exporting.CAMERA_OUTPUT
             built = _build_sd_look_files(
                 hw,
                 stem=stem,
@@ -1283,23 +1280,20 @@ def export_all_looks_sd():
                 input_gamma=input_gamma,
                 color_matrix=color_matrix,
                 input_range=input_range,
-                override_metadata=False,
+                override_metadata=bool(cm.get("override_metadata", False)),
                 include_chart=True,
                 look_label=look_name,
                 source_input_space=src_space,
                 source_color_matrix=src_matrix,
-                source_output=src_cfg.get("source_output") or None,
-                isp_output=src_cfg.get("isp_output") or None,
+                source_output=src_source_output,
+                isp_output=src_isp_output,
                 fit_input_range=src_cfg.get("fit_input_range") or None,
                 require_score=True,
+                package="camera",
             )
             pkg = built["package"]
-            if pkg == "camera":
-                cube_rel = f"fpSup/LUT/{built['cube_filename']}"
-                cache_rel = built["cache_rel"]
-            else:
-                cube_rel = f"studio/{built['cube_filename']}"
-                cache_rel = f"studio/{Path(built['cache_rel']).name}"
+            cube_rel = f"fpSup/LUT/{built['cube_filename']}"
+            cache_rel = built["cache_rel"]
             entries.append((f"{folder}/{cube_rel}", built["cube_bytes"]))
             entries.append((f"{folder}/{cache_rel}", built["jft_bytes"]))
             cam_meta = built["cam_meta"]
@@ -1341,12 +1335,11 @@ def export_all_looks_sd():
         else:
             # No retained source: write a labelled hardware preset, never a
             # zero-statistics JFT that the camera would display as 100 %.
+            src_cfg = look.get("source_config") if isinstance(look.get("source_config"), dict) else {}
             preset = _hardware_preset(
                 hw, reason="this saved look has no retained source LUT",
-                config=dict(source_output=(look.get("source_config") or {}).get(
-                                "source_output", colorspace.DEFAULT_OUTPUT),
-                            isp_output=(look.get("source_config") or {}).get(
-                                "isp_output", colorspace.DEFAULT_OUTPUT),
+                config=dict(source_output=src_cfg.get("source_output") or exporting.CAMERA_OUTPUT,
+                            isp_output=src_cfg.get("isp_output") or exporting.CAMERA_OUTPUT,
                             input_space=input_space, input_gamma=input_gamma,
                             color_matrix=color_matrix, input_range=input_range))
             rel = f"presets/{stem}.hw.json"
@@ -1370,8 +1363,7 @@ def export_all_looks_sd():
 
     exported_at = now.isoformat(timespec="seconds")
     scored = sum(1 for item in manifest_looks if item["scoring"] == "scored")
-    packages = {name: sum(1 for item in manifest_looks if item.get("package") == name)
-                for name in ("camera", "studio")}
+    camera_count = sum(1 for item in manifest_looks if item.get("package") == "camera")
     manifests_only = sum(1 for item in manifest_looks if item.get("kind") == "hardware_preset")
     manifest = {
         "exported_at": exported_at,
@@ -1379,31 +1371,27 @@ def export_all_looks_sd():
         "count": len(manifest_looks),
         "scored": scored,
         "unscored": len(manifest_looks) - scored,
-        "packages": {**packages, "hardware_preset": manifests_only},
+        "packages": {"camera": camera_count, "hardware_preset": manifests_only},
         "scoring_note": ("unscored looks carry zero header statistics: the camera will show "
                          "100 % match, which is not evidence of accuracy"),
         "looks": manifest_looks,
     }
     readme_lines = [
-        "SIGMA fp L 自定义风格批量包（相机包 + Studio 包）",
+        "SIGMA fp L 自定义风格批量包",
         "=" * 40,
         f"导出时间: {exported_at}",
         f"导出目录: {folder}/",
         f"风格数量: {len(manifest_looks)}",
-        f"包类型: 相机 {packages['camera']} 个，Studio {packages['studio']} 个，"
-        f"硬件参数预设 {manifests_only} 个",
+        f"包类型: 相机包 {camera_count} 个，硬件参数预设 {manifests_only} 个",
         "",
         "【重要安装说明 — 请务必仔细阅读】",
         "1. 解压本 ZIP 文件，打开其中的 " + folder + "/ 目录。",
-        f"2. 只有本包内确实存在 fpSup/ 目录时（本次 {packages['camera']} 个相机包），",
+        f"2. 只有本包内确实存在 fpSup/ 目录时（本次 {camera_count} 个相机包），",
         "   才把 fpSup/LUT/ 内的 .cube 拷到 SD 卡根目录 fpSup/LUT/，",
         "   把 fpSup/LUTDATA/ 内的 .JFT 拷到 fpSup/LUTDATA/（合并添加）。",
-        f"3. Studio 包位于 studio/（本次 {packages['studio']} 个）：其中的 .cube 带 Studio 输出声明，",
-        "   .JFT 按交付定义评分。相机只能自动重建 Rec.709 / Gamma 2.4 的等价定义，",
-        "   因此 studio/ 内的文件不要放入 fpSup/ 期待自动重建。",
-        "4. 【切勿整文件夹替换 fpSup/！】直接覆盖整个 fpSup/ 文件夹会导致 SD 卡内原有的设置或其它风格丢失。",
-        "5. 相机包中的 .JFT 为 CAM1 预编译缓存，SIGMA fp L 3.02 固件可直接读取，无需机内重新转换。",
-        "6. 【评分说明】保留源 LUT 关联的风格会重新评分并导出 .JFT；",
+        "3. 【切勿整文件夹替换 fpSup/！】直接覆盖整个 fpSup/ 文件夹会导致 SD 卡内原有的设置或其它风格丢失。",
+        "4. 相机包中的 .JFT 为 CAM1 预编译缓存，SIGMA fp L 3.02 固件可直接读取，无需机内重新转换。",
+        "5. 【评分说明】保留源 LUT 关联的风格会重新评分并导出 .JFT；",
         "   没有源关联的风格只导出 presets/*.hw.json 硬件参数预设，不写零占位 JFT，",
         "   因此不会在机内显示一个假的 100% match。",
         "",
@@ -1417,10 +1405,9 @@ def export_all_looks_sd():
                 f"[{cm_entry['input_space']} / {cm_entry['input_gamma']} / {cm_entry['color_matrix']} / {cm_entry['input_range']}]"
             )
         else:
-            pkg_label = "相机包" if entry.get("package") == "camera" else "Studio 包（勿放入 fpSup/）"
             readme_lines.append(
                 f"{idx}. {entry['name']} -> {entry['cube_path']} + {entry['jft_path']} "
-                f"[{pkg_label}] "
+                f"[相机包] "
                 f"[{cm_entry['input_space']} / {cm_entry['input_gamma']} / {cm_entry['color_matrix']} / {cm_entry['input_range']}]"
             )
     readme_text = "\n".join(readme_lines) + "\n"
@@ -1439,13 +1426,9 @@ def export_all_looks_sd():
             "Content-Disposition": f'attachment; filename="{folder}.zip"',
             "X-Export-Count": str(len(manifest_looks)),
             "X-Export-Folder": folder,
-            "X-Export-Camera": str(packages["camera"]),
-            "X-Export-Studio": str(packages["studio"]),
+            "X-Export-Camera": str(camera_count),
             "X-Export-Presets": str(manifests_only),
-            "X-Package": ("camera" if packages["camera"] and not packages["studio"]
-                          and not manifests_only else
-                          "studio" if packages["studio"] and not packages["camera"]
-                          and not manifests_only else "mixed"),
+            "X-Package": ("camera" if camera_count and not manifests_only else "mixed"),
         },
     )
 

@@ -537,7 +537,8 @@ def effective_input_cube(cube: "Cube", *, input_range: str = "unit",
 
 
 def bake_output_encoding(cube, source_output: str, target_output: str, *,
-                         size: int | None = None, error_budget: float = 8e-4):
+                         size: int | None = None, error_budget: float = 8e-4,
+                         max_size: int = 65, max_error_budget: float = 1e-2):
     """Return a resampled cube whose output codes are baked to ``target_output``.
 
     A camera may regenerate its own cache from the companion ``.cube``, so an
@@ -549,8 +550,12 @@ def bake_output_encoding(cube, source_output: str, target_output: str, *,
       exists), so a non-unit ``LUT_3D_INPUT_RANGE`` / ``DOMAIN`` survives;
     * a pure 1D LUT is resampled to 3D instead of being returned unchanged;
     * the resampling error is measured against the converted source on dense
-      probes; above ``error_budget`` the grid is refined (up to 129) or the
-      function raises, refusing an inexact export.
+      probes; above ``error_budget`` the grid is refined up to ``max_size``
+      (default 65, the SIGMA camera's maximum ``LUT_3D_SIZE`` and safely under
+      the 16 MiB ``.cube`` limit).  At ``max_size``, a small local shadow-knee
+      residual (within ``max_error_budget`` and ``p99 <= 2 * error_budget``) is
+      accepted rather than inflating to 129³ (~60 MiB); larger errors raise,
+      refusing an inexact export.
     """
     from . import colorspace
 
@@ -563,9 +568,10 @@ def bake_output_encoding(cube, source_output: str, target_output: str, *,
     lo, hi = span[0].copy(), span[1].copy()
     if not np.isfinite(span).all() or np.any(hi <= lo):
         raise ValueError("cannot bake a cube with an invalid input range")
+    cap = max(int(max_size), int(size)) if size is not None else int(max_size)
     if size is None:
-        base = max(17, cube.size3d)
-        size = base if (cube.size3d and not cube.shaper) else 65
+        base = max(17, min(cap, cube.size3d))
+        size = base if (cube.size3d and not cube.shaper) else min(cap, 65)
     rng = np.random.default_rng(20261213)
     # probes follow each channel's own range: DOMAIN_MAX 1 2 4 means the blue
     # axis ends at 4, not that every channel stops at 1
@@ -587,14 +593,19 @@ def bake_output_encoding(cube, source_output: str, target_output: str, *,
                    domain_min=lo.copy(), domain_max=hi.copy(),
                    range_1d=np.stack([lo, hi]), range_3d=np.stack([lo, hi]),
                    metadata=dict(cube.metadata), path=cube.path)
-        err = float(np.abs(out.apply(probes) - expected).max())
+        diffs = np.abs(out.apply(probes) - expected)
+        err = float(diffs.max())
+        p99 = float(np.percentile(diffs, 99))
         if err <= error_budget:
             break
-        if int(size) >= 129:
+        if int(size) >= cap:
+            if err <= max_error_budget and p99 <= error_budget * 2:
+                break
             raise ValueError(
-                f"output re-encoding needs more than 129 nodes (max error {err:.2e} > "
-                f"{error_budget:.1e}); refusing an inexact export")
-        size = min(129, int(size) * 2)
+                f"output re-encoding needs more than {cap} nodes (max error {err:.2e}, "
+                f"p99 {p99:.2e} > {error_budget:.1e}); refusing an inexact export")
+        next_size = int(size) * 2 - 1 if int(size) > 2 else int(size) * 2
+        size = min(cap, max(int(size) + 1, next_size))
     tags = {"srgb-g22": ("srgb", "gamma22"),
             "rec709-gamma24": ("rec709", "gamma24"),
             "srgb": ("srgb", "srgb")}
@@ -672,11 +683,15 @@ def ensure_fpsup_comments(
     has_range = "input_range" in meta
 
     norm_req_gamma = jft_codec.LEGACY_GAMMAS.get(input_gamma, input_gamma)
-    if has_space and has_gamma:
+    # A cube may already declare space + gamma but leave the matrix/range out.
+    # The camera then resolves those to its own defaults (matrix Off, range fp),
+    # which may not be what this delivery actually used; only a file that
+    # declares all four is safe to pass through untouched.
+    if has_space and has_gamma and has_matrix and has_range:
         orig_space = meta["input_space"]
         orig_gamma = jft_codec.LEGACY_GAMMAS.get(meta["input_gamma"], meta["input_gamma"])
-        orig_matrix = meta["color_matrix"] if has_matrix else ("custom" if has_custom_matrix else "off")
-        orig_range = meta["input_range"] if has_range else "fp"
+        orig_matrix = meta["color_matrix"]
+        orig_range = meta["input_range"]
         if not override_metadata or (
             orig_space == input_space
             and orig_gamma == norm_req_gamma
@@ -731,7 +746,7 @@ def ensure_fpsup_comments(
     if override_metadata:
         strip_tags.update({"FPSUP_INPUT_COLOR_SPACE", "FPSUP_INPUT_GAMMA", "FPSUP_INPUT_RANGE"})
         if not (has_custom_matrix and eff_matrix == "custom"):
-            strip_tags.add("FPSUP_COLOR_MATRIX")
+            strip_tags.update({"FPSUP_COLOR_MATRIX", "FPSUP_COLOR_MATRIX1", "FPSUP_COLOR_MATRIX2"})
     else:
         if not has_space and meta.get("input_space") == "unset":
             strip_tags.add("FPSUP_INPUT_COLOR_SPACE")

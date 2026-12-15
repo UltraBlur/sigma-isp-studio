@@ -46,10 +46,11 @@ def test_export_sd_rescores_against_the_cube_it_ships(tmp_path, capsys):
     white_cube = _all_cube(tmp_path / "white.cube", 1.0)
     out = tmp_path / "SD"
     code = cli.main(["export-sd", str(jft), "--cube", str(white_cube), "--out", str(out),
+                     "--color-matrix", "off", "--source-input-space", "rec709-gamma24",
                      "--source-output", "rec709-gamma24", "--isp-output", "rec709-gamma24"])
     assert code == 0
     capsys.readouterr()
-    produced = next((out / "studio").glob("*.JFT"))
+    produced = next((out / "fpSup" / "LUTDATA").glob("*.JFT"))
     parsed = jft_codec.decode(produced.read_bytes())
     expected = evaluation.evaluate_export(
         parsed["payload"], evaluation.EvaluationSource.from_cube(cube_io.Cube.read(white_cube)),
@@ -86,11 +87,13 @@ def test_hash_name_reexport_rebinds_identity_and_recomputes(tmp_path, capsys):
     w = _all_cube(tmp_path / "w.cube", 1.0)
     out = tmp_path / "SD"
     assert cli.main(["export-sd", str(jft), "--cube", str(w), "--out", str(out),
-                     "--hash-name", "--source-output", "rec709-gamma24",
+                     "--hash-name", "--color-matrix", "off",
+                     "--source-input-space", "rec709-gamma24",
+                     "--source-output", "rec709-gamma24",
                      "--isp-output", "rec709-gamma24"]) == 0
     text = capsys.readouterr().err
     assert "source changed" in text
-    produced = next((out / "studio").glob("*.JFT"))
+    produced = next((out / "fpSup" / "LUTDATA").glob("*.JFT"))
     parsed = jft_codec.decode(produced.read_bytes())
     wcube = cube_io.Cube.read(w)
     assert parsed["key"][0] == bytes.fromhex(wcube.source_sha256[:16])

@@ -90,19 +90,20 @@ def test_torch_output_lab_matches_numpy_and_has_finite_gradients():
 
 def test_shader_and_front_end_carry_the_output_configuration():
     from pathlib import Path
-    frag = Path("web/shaders/sigma_isp.frag").read_text()
+    root = Path(__file__).resolve().parents[1]
+    frag = (root / "web/shaders/sigma_isp.frag").read_text()
     assert "uniform int uOutputEncoding" in frag
     # the sRGB canvas only applies the legacy power ratio for a 2.4 output
     assert "if (uOutputEncoding == 1)" in frag
     assert "safe_pow3(code, 2.4)" not in frag.split("uDisplayMode == 2")[1].split("}")[0]
-    js = Path("web/app.js").read_text()
+    js = (root / "web/app.js").read_text()
     for token in ("source_output:", "isp_output:", "objective_version:",
                   "uOutputEncoding", "getIspOutput", "getTransformFingerprint"):
         assert token in js, token
-    html = Path("web/index.html").read_text()
-    for element in ('id="cubeSourceOutput"', 'id="ispOutput"'):
-        assert element in html, element
-    # round-7 UI simplification: the objective is no longer a page option, it is
-    # fixed to the current v2 method in the request builder
-    assert 'id="fitObjective"' not in html
+    html = (root / "web/index.html").read_text()
+    assert 'id="cubeSourceOutput"' in html
+    # the delivery target is fixed to the camera contract: no 2.2 selector
+    assert 'id="ispOutput"' not in html
+    assert 'Rec.709 / Gamma 2.4（固定）' in html
     assert 'const FIT_OBJECTIVE = "v2"' in js
+    assert 'state.ispOutput = "rec709-gamma24"' in js

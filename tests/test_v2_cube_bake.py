@@ -38,3 +38,20 @@ def test_no_bake_when_encodings_match_or_cube_missing():
     cube = _identity_cube()
     assert cube_io.bake_output_encoding(cube, "srgb-g22", "srgb-g22") is None
     assert cube_io.bake_output_encoding(None, "srgb-g22", "srgb-g22") is None
+
+
+def test_bake_65_cube_stays_within_camera_size_and_16_mib_limit():
+    """A 65^3 film-like LUT baked srgb-g22 -> rec709-gamma24 must not inflate to 129^3 (>16 MiB)."""
+    n = 65
+    axis = np.linspace(0.0, 1.0, n)
+    b, g, r = np.meshgrid(axis, axis, axis, indexing="ij")
+    # Steep shadow toe similar to a 65^3 film emulation LUT (triggers >8e-4 max residual at 65^3)
+    table = np.clip(np.stack([r, g, b], axis=-1) ** 1.6, 0.0, 1.0)
+    cube = cube_io.Cube(title="film65", lut1d=None, lut3d=table)
+    baked = cube_io.bake_output_encoding(cube, "srgb-g22", "rec709-gamma24")
+    assert baked is not None
+    assert baked.size3d == 65
+    raw = baked.to_text().encode("utf-8")
+    assert len(raw) <= cube_io.MAX_SOURCE_BYTES
+    parsed = cube_io.Cube.parse(raw)
+    assert parsed.size3d == 65

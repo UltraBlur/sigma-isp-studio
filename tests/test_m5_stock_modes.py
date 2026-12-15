@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import socket
 import subprocess
@@ -146,20 +147,30 @@ def test_api_stock_modes_list_and_detail_and_sd_export():
     tone = np.frombuffer(base64.b64decode(hw["tone"]), "<u2")
     assert tone.size == 3 * K.NTONE
 
-    # Tweak and export a CAM1 SD package directly from the loaded stock mode
+    # Tweak and export an unscored hardware preset ZIP directly from the loaded stock mode
     tweaked = dict(hw)
     tweaked["m2"] = list(hw["m2"])
     tweaked["m2"][0] = int(tweaked["m2"][0]) - 5
     sd = client.post(
         "/api/export-sd",
-        json={"hw": tweaked, "chart": True, "cube_name": "fpl_teal_orange_mod"},
+        json={
+            "hw": tweaked,
+            "chart": True,
+            "cube_name": "fpl_teal_orange_mod",
+            "isp_output": "rec709-gamma24",
+            "require_score": False,
+        },
     )
     assert sd.status_code == 200
+    assert sd.headers["X-Scoring"] == "unscored"
     with zipfile.ZipFile(io.BytesIO(sd.content)) as zf:
-        jft_names = [n for n in zf.namelist() if n.endswith(".JFT")]
-        assert len(jft_names) == 1
-        decoded = jft_codec.decode(zf.read(jft_names[0]))
-        assert jft_codec.fp_l_issues(decoded["hw"]) == []
+        names = zf.namelist()
+        assert not any(n.endswith(".JFT") for n in names)
+        presets = [n for n in names if n.endswith(".hw.json")]
+        assert len(presets) == 1
+        preset = json.loads(zf.read(presets[0]))
+        assert preset["scoring"] == "unscored"
+        assert preset["fp_l_issues"] == []
 
     assert client.get("/api/stock-modes/nonexistent_mode").status_code == 404
 

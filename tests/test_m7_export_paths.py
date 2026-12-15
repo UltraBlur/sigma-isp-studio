@@ -69,7 +69,7 @@ def test_cli_web_and_sd_agree_for_the_same_source_and_payload(tmp_path, capsys, 
         jft_name = next(n for n in zf.namelist() if n.endswith(".JFT"))
         sd_parsed = jft_codec.decode(zf.read(jft_name))
         manifest = json.loads(zf.read("manifest.json"))
-    assert manifest["package"] in ("studio", "camera")
+    assert manifest["package"] == "camera"
     assert sd_parsed["chart"] == ev.chart
     assert tuple(sd_parsed["stats"]) == _header_quantised(ev)
     assert manifest["protocol"] == ev.protocol
@@ -81,9 +81,11 @@ def test_cli_web_and_sd_agree_for_the_same_source_and_payload(tmp_path, capsys, 
     src.write_bytes(jft_codec.encode(payload, (bytes.fromhex(ev.source["source_sha256"][:16]), 3, 2, 100, 0),
                                      stats=evaluation.header_stats(ev), chart=ev.chart))
     assert cli.main(["export-sd", str(src), "--cube", str(tmp_path / "film.cube"),
-                     "--out", str(tmp_path / "SD")]) == 0
+                     "--out", str(tmp_path / "SD"),
+                     "--source-output", "rec709-gamma24",
+                     "--isp-output", "rec709-gamma24"]) == 0
     capsys.readouterr()
-    cli_jft = next((tmp_path / "SD" / "studio").glob("*.JFT"))
+    cli_jft = next((tmp_path / "SD" / "fpSup" / "LUTDATA").glob("*.JFT"))
     cli_parsed = jft_codec.decode(cli_jft.read_bytes())
     assert cli_parsed["chart"] == ev.chart
     assert tuple(cli_parsed["stats"]) == _header_quantised(ev)

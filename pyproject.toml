@@ -1,6 +1,6 @@
 [project]
 name = "sigma-isp-studio"
-version = "0.5.0"
+version = "1.0.0"
 description = "Bit-exact SIGMA fp / fp L ISP simulation, offline .cube -> .JFT fitting, and a WebGL2 grading studio"
 requires-python = ">=3.11"
 dependencies = [

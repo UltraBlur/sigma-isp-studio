@@ -65,27 +65,33 @@ def test_fit_verify_export(tmp_path, capsys):
     assert res.returncode == 0, res.stderr
 
     sd = tmp_path / "SD"
-    # default 2.2 fit is a Studio package, not a camera auto-rebuild package
-    sd_cube = sd / "studio" / "film.cube"
+    assert not (sd / "studio").exists()
+    sd_cube = sd / "fpSup" / "LUT" / "film.cube"
     assert sd_cube.is_file()
     sd_cube_bytes = sd_cube.read_bytes()
     parsed_sd_cube = cube_io.Cube.parse(sd_cube_bytes)
     assert parsed_sd_cube.metadata["input_space"] == "rec709"
-    assert parsed_sd_cube.metadata["input_gamma"] == "gamma24"
+    # a camera-linear fit is labelled Rec.709 + Linear (the camera menu's pair)
+    assert parsed_sd_cube.metadata["input_gamma"] == "linear"
     assert parsed_sd_cube.metadata["color_matrix"] == "standard"
     assert parsed_sd_cube.metadata["input_range"] == "unit"
     cam_sha = jft_codec.camera_identity("film.cube", len(sd_cube_bytes))
-    cache = list((sd / "studio").glob("*.JFT"))
+    cache = list((sd / "fpSup" / "LUTDATA").glob("*.JFT"))
     assert len(cache) == 1 and cache[0].name == jft_codec.sd_path(cam_sha.hex(), fp=False).split("/")[-1]
     parsed_cache = jft_codec.decode(cache[0].read_bytes())
-    assert parsed_cache["key"] == (cam_sha[:8], 6, 1, 100, 0)
+    assert parsed_cache["key"] == (cam_sha[:8], 6, 3, 100, 0)
     assert parsed_cache["payload"] == parsed["payload"]
 
     # legacy --hash-name compatibility
     sd_hash = tmp_path / "SD_HASH"
     assert cli.main(["export-sd", str(jft), "--cube", str(tmp_path / "film.cube"),
-                     "--out", str(sd_hash), "--hash-name"]) == 0
-    hash_cache = list((sd_hash / "studio").glob("*.JFT"))
+                     "--out", str(sd_hash), "--hash-name",
+                     "--input-space", "rec709", "--input-gamma", "linear",
+                     "--color-matrix", "standard",
+                     "--source-input-space", "camera-linear",
+                     "--source-color-matrix", "standard",
+                     "--source-output", "srgb-g22"]) == 0
+    hash_cache = list((sd_hash / "fpSup" / "LUTDATA").glob("*.JFT"))
     assert len(hash_cache) == 1 and hash_cache[0].name == jft_codec.sd_path(cube.source_sha256).split("/")[-1]
     # identity is rebound and the header is re-scored against the shipped cube;
     # the payload itself must be unchanged
@@ -136,6 +142,6 @@ def test_fit_color_matrix_off_sets_header_matrix_one(tmp_path, capsys):
     capsys.readouterr()
     parsed = jft_codec.decode((out / "identity.JFT").read_bytes())
     assert parsed["key"][4] == 1
-    sd_cube = cube_io.Cube.parse((tmp_path / "SD" / "studio" / "identity.cube").read_bytes())
+    sd_cube = cube_io.Cube.parse((tmp_path / "SD" / "fpSup" / "LUT" / "identity.cube").read_bytes())
     assert sd_cube.metadata["color_matrix"] == "off"
     assert cli.main(["verify", str(out / "identity.JFT"), "--against", str(tmp_path / "identity.cube")]) == 0

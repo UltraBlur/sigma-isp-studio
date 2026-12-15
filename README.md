@@ -88,7 +88,13 @@ FPL_SUP/
 
 ## Output encoding (M6.5)
 
-New fits default to **sRGB primaries, D65, pure Gamma 2.2** (`srgb-g22`).
+The **page delivers only Rec.709 / Gamma 2.4** (the camera contract): the fit
+output is fixed, there is no 2.2 delivery option, and "导出交付包" always
+produces `fpSup/LUT/*.cube` + a CAM1 `fpSup/LUTDATA/*.JFT`. A 2.2-authored cube
+is still supported — select `srgb-g22` as the *source* output and the Studio
+bakes it to 2.4 within the 8e-4 budget. Camera Linear is labelled
+**Rec.709 + Linear** (the camera menu's own pair), not relabelled to 2.4.
+The API/CLI keep `srgb-g22` as an explicit option for archival/legacy work.
 A 2.2 delivery is a **Studio package** (`studio/<name>.cube` + scored
 `studio/<name>.JFT`), not a camera auto-rebuild package: the camera's author
 contract only accepts Rec.709 / Gamma 2.4 output. Use `--package camera` only

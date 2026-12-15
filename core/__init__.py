@@ -6,3 +6,7 @@ The single source of truth for every constant and formula in this package is
 (the fp L 3.02 acceptance rules).  Never introduce a number here that cannot be
 pointed at one of those files.
 """
+
+from .version import VERSION, __version__
+
+__all__ = ["VERSION", "__version__"]
