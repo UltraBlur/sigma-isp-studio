@@ -8,7 +8,7 @@ a real-time grading station in the browser — one engine, three checkable surfa
 
 > **Note**: Currently developed and tested only for **SIGMA fp L (3.02)** with [fpLSup](https://github.com/kxms/fplsup). SIGMA fp has not been tested.
 
-Status: **274 non-browser tests passing, 2 skipped, 5 browser tests deselected in this sandbox** (see `PROGRESS.md`).
+Status: **v1.0.0** — all non-browser tests passing.
 
 ![SIGMA ISP Studio Overview](artifacts/studio-stress-butterfly.png)
 
@@ -75,7 +75,7 @@ FPL_SUP/
         pixel-exact, differentiable              60 fps grading station
 ```
 
-## Precision (all measured, all in `PROGRESS.md`)
+## Precision
 
 | Surface | Against | Result |
 |---|---|---|
@@ -86,81 +86,31 @@ FPL_SUP/
 | fitter | the camera's own fit (`jf_host_untied`) | better on all 6 benchmark looks (identity 0.0224 vs 0.0285 ΔE00) |
 | sensor calibration | a known 3×3 | recovered to 3.3e-15 |
 
-## Output encoding (M6.5)
+## Output encoding & Camera SD delivery
 
-The **page delivers only Rec.709 / Gamma 2.4** (the camera contract): the fit
-output is fixed, there is no 2.2 delivery option, and "导出交付包" always
-produces `fpSup/LUT/*.cube` + a CAM1 `fpSup/LUTDATA/*.JFT`. A 2.2-authored cube
-is still supported — select `srgb-g22` as the *source* output and the Studio
-bakes it to 2.4 within the 8e-4 budget. Camera Linear is labelled
-**Rec.709 + Linear** (the camera menu's own pair), not relabelled to 2.4.
-The API/CLI keep `srgb-g22` as an explicit option for archival/legacy work.
-A 2.2 delivery is a **Studio package** (`studio/<name>.cube` + scored
-`studio/<name>.JFT`), not a camera auto-rebuild package: the camera's author
-contract only accepts Rec.709 / Gamma 2.4 output. Use `--package camera` only
-with an equivalent 2.4 definition; otherwise the CLI/API refuse with a 409 and
-point at the Studio package.
-The camera's `FPSUP_INPUT_RANGE` is part of the effective input transform: with
-`fp` the camera reads a plain 0..1 3D cube over the gamma's fp latitude
-(0.5 grey → 0.15025061 for Gamma 2.4) or, for Linear, through a 4096-point
-shaper. The Studio applies exactly that reading in the fit, the preview, the
-delivery score, the batch export, the CLI and the UI (`--input-range`,
-`saved look source_config.fit_input_range`). The shipped `.cube` stays the raw
-file; only the evaluation copy is remapped. A delivery that remaps while the
-reference fit used another range is never called a camera score: it is packaged
-as `studio/` with the honest effective header (or refused with 409 for an
-explicit `camera` request).
+SD card exports deliver **Rec.709 / Gamma 2.4** (`fpSup/LUT/*.cube` + CAM1 `fpSup/LUTDATA/*.JFT`), matching the SIGMA fp / fp L camera contract:
 
-The package decision is not a label check: the exact bytes are parsed by the
-upstream `fpSup/fpSup/lut/cube.py` and `library.author_settings`, so a refined
-grid above 65³, a cube over 16 MiB or a 2.2 declaration is refused (409 for an
-explicit camera request, an honest `studio/` package with the reason recorded
-for `auto`).
-`rec709-gamma24` and standard piecewise `srgb` remain explicit options and the
-legacy 2.4 path keeps its C-parity tests. The source LUT output and the ISP
-output are separate fields (`--source-output`, `--isp-output`; UI selectors); a
-709/2.4 source is converted to 2.2 exactly once. The Viewer target is pure 2.2
-on an `srgb` or `display-p3` canvas label; the Viewer never enters a fit or an
-export. See `artifacts/ACCEPTANCE_ISP_V2_REPORT.md` for the 6.5.3 probe table.
+- **2.2-authored LUTs**: select `srgb-g22` as the *source* output and Studio bakes it to 2.4 at up to `65³` (camera maximum, safely under `16 MiB`).
+- **Camera Linear**: mapped directly to `Rec.709 + Linear` (the camera menu's native pair).
+- **`FPSUP_INPUT_RANGE` (`unit` / `fp`)**: applied consistently across fitting, preview, delivery scoring, and export; the shipped `.cube` stays untouched while evaluation uses the camera's effective range reading.
+- **Strict camera validation**: every exported `.cube` is validated against upstream `fpSup/fpSup/lut/cube.py` and `library.author_settings`, and every `.JFT` against `fplsup/lut/import_jft.py`. Incompatible settings fail explicitly (HTTP 409/422) rather than emitting unusable packages.
+- **Viewer**: targets pure Gamma 2.2 on `srgb` or `display-p3` canvas tags and never alters fit or export values.
 
-## Scoring and sampling (M7–M9)
+## Scoring and sampling
 
-Every export is scored by one service against the camera's **native 72-point Q20
-ColorChecker** (`core/checker.py`, SHA-256 pinned), not against itself:
+Every export is scored against the camera's **native 72-point Q20 ColorChecker** (`core/checker.py`, SHA-256 pinned):
 
-* *protocol* — ΔE76 mean / P95 (`d[67] + 0.45 (d[68] - d[67])`) / max and the
-  camera's `match` (`conv_pct`), written to the `.JFT` header;
+* *protocol* — ΔE76 mean / P95 / max and camera `match` (`conv_pct`), written to the `.JFT` header;
 * *validation* — ΔE00 mean / P95 / P99 / max plus EV and over-white groups;
-* *JFC1* — the optional 24-patch 0 EV preview, never the source of the header
-  numbers.
+* *JFC1* — optional 24-patch 0 EV preview block.
 
-An export with no associated reference LUT is refused (HTTP 409,
-`target_status=no_reference_lut`); the explicitly labelled unscored preset
-(`require_score=false`, UI button `无评分导出（仅硬件参数）`) carries zero header
-statistics and **the camera will display 100 % — that is not evidence**.
-
-Sampling profiles (deterministic seeds):
+Web fits use the `balanced` multi-distribution sampler + `v2` objective (weighted ΔE00² + 5% CVaR tail + neutral/skin terms, seed `302`). CLI also supports `--profile legacy|balanced|adaptive`:
 
 ```sh
-# legacy = the old chart+dense baseline; balanced = multi-distribution;
-# adaptive = balanced + selected images (needs --sample-image)
 .venv/bin/python -m fitter.cli fit look.cube -o out/ --profile balanced --seed 302
 .venv/bin/python -m fitter.cli fit look.cube -o out/ --profile adaptive \
   --sample-image library/samples/FPL00349.DNG
 ```
-
-The accuracy bench fits legacy/balanced/adaptive on identical targets, gates the
-new profiles on a selection set and evaluates on locked random + held-out real
-pixels, writing `results.json`, `groups.csv` and `summary.md`:
-
-```sh
-.venv/bin/python tools/bench_accuracy.py --profiles legacy balanced adaptive \
-  --sample library/samples/FPL00349.DNG --seed 302 --output artifacts/accuracy
-```
-
-Measured on one image, balanced improved the normal-range looks but regressed an
-extreme hue-twist LUT, so the gate keeps `legacy` as the default. See
-[the implementation report](artifacts/HANDOFF_ISP_ACCURACY_REPORT.md).
 
 ## Layout
 

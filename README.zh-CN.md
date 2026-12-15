@@ -99,37 +99,25 @@ FPL_MAIN=/path/to/MAIN_c0000000.bin FPL_DATA=/path/to/DATA_c2f06a00.bin \
 
 把这两个文件夹里的文件**分别拷进** SD 卡对应的 `fpSup/LUT/` 和 `fpSup/LUTDATA/` 目录即可（**不要**直接把整个 `fpSup` 文件夹拖过去替换，会把卡里原来的程序文件覆盖掉）。插卡开机进 `系统 → fpSup → LUT Manager` 开启就能用。
 
-### 输出编码（M6.5）
+### 输出编码与相机交付
 
-`FPSUP_INPUT_RANGE` 属于有效输入变换：设为 `fp` 时，相机把普通 0..1 三维 LUT 按该 gamma 的 fp 范围读取（Gamma 2.4 下 0.5 灰变为 0.15025061），Linear 则经 4096 点 shaper。Studio 在拟合、预览、交付评分、批量导出、CLI 与网页中使用同一有效变换（`--input-range`、保存风格的 `source_config.fit_input_range`）；交付的 `.cube` 保持原文件，只有求值副本被重映射。若交付发生重映射而参考拟合用的是另一范围，绝不当作相机有效分数：`auto` 输出 `studio/` 并写入诚实的有效头部，显式 `camera` 返回 409。
+SD 卡导出只生成符合 SIGMA fp / fp L 相机契约的 **Rec.709 / Gamma 2.4** 相机包（`fpSup/LUT/*.cube` + CAM1 `fpSup/LUTDATA/*.JFT`）：
 
-网页**只交付 Rec.709 / Gamma 2.4**（相机契约）：拟合输出固定，已移除 2.2 交付选项；点「导出交付包」直接得到 `fpSup/LUT/*.cube` + 可被 fp L 直接加载的 CAM1 `fpSup/LUTDATA/*.JFT`。2.2 作者的 LUT 仍可交付——把「源 LUT 输出」选为 `srgb-g22`，软件按 8e-4 预算烘焙到 2.4。Camera Linear 标为 **Rec.709 + Linear**（相机菜单同款），不再错标成 2.4。API/CLI 仍保留 2.2 作为显式选项，用于留档/兼容。
+- **2.2 源 LUT**：把「源 LUT 输出」选为 `sRGB 2.2`，软件会自动将 2.2 烘焙到 2.4（上限 `65³`，符合相机与 16 MiB 限制）。
+- **Camera Linear**：直接映射为相机菜单对应的 `Rec.709 + Linear`。
+- **输入范围（`unit` / `fp`）**：拟合、预览、评分与导出保持同一套读取方式；交付 `.cube` 不改写原数据。
+- **严格校验**：每次导出都会经过上游 `fpSup` 与 `fplsup` 导入器校验，不合规配置会直接报错说明原因，不再输出相机无法识别的包。
+- **画布显示**：预览画布支持 `sRGB (2.2)` 与 `P3 (2.2)`，只影响屏幕显示，不参与拟合和导出。
 
-2.2 交付是 **Studio 包**（`studio/<name>.cube` + 按交付定义评分的 `.JFT`），不是相机自动重建包；相机作者契约只接受 Rec.709 / Gamma 2.4 输出。包类型由服务端对最终字节做上游 `cube.py` + `library.author_settings` 解析后决定：细化到 65³ 以上、超过 16 MiB 或声明 2.2 都会拒绝（显式 `camera` 返回 409，`auto` 降级为 `studio/` 并记录原因）。
+### 评分与采样
 
-新建拟合默认 **sRGB 原色、D65、纯 Gamma 2.2**（`srgb-g22`）；`rec709-gamma24` 和标准分段 `srgb` 仍可显式选择，旧 2.4 路径保留 C 对齐测试。源 LUT 输出与 ISP 输出分开（`--source-output` / `--isp-output`，网页有对应选择器），709/2.4 源只转换一次。Viewer 目标为纯 2.2，画布标签为 `srgb` 或 `display-p3`；Viewer 不参与拟合和导出。数值探针与 2.2 精度表见 `artifacts/ACCEPTANCE_ISP_V2_REPORT.md`。
-
-### 评分与采样（M7–M9）
-
-每次导出都由同一个评价服务对照**相机原生 72 点 Q20 色卡**打分（`core/checker.py`，SHA-256 固定），不再拿自己的输出当目标：
-
-- **协议分**：ΔE76 均值 / P95（`d[67] + 0.45 (d[68] − d[67])`）/ 最大值，以及机内 `match`，写进 `.JFT` 文件头；
-- **验证分**：ΔE00 均值 / P95 / P99 / 最大值，另按 EV 分组和超白分组；
-- **JFC1**：可选的 0 EV 24 色预览块，只做预览，不参与头部统计。
-
-没有关联参考 LUT 的导出会被拒绝（HTTP 409，`target_status=no_reference_lut`）。确实需要时，可以走明确标注的「无评分导出（仅硬件参数）」：文件头统计为零占位，**机内会显示 100%，但那不代表准确度**。
-
-采样模式（种子确定，可复现）：
+每次导出都对照**相机原生 72 点 Q20 色卡**（`core/checker.py`）计算协议分（ΔE76 与机内 `Match %`）和验证分（ΔE00）。网页端固定采用 `balanced` 多分布采样 + `v2` 目标函数（加权 ΔE00² + 5% 尾部 CVaR + 灰轴/肤色项，seed `302`）；CLI 仍支持手动指定采样模式：
 
 ```sh
-# legacy = 旧 chart+dense 基线；balanced = 多分布通用训练；
-# adaptive = balanced + 当前样图（需 --sample-image）
 .venv/bin/python -m fitter.cli fit look.cube -o out/ --profile balanced --seed 302
 .venv/bin/python -m fitter.cli fit look.cube -o out/ --profile adaptive \
   --sample-image library/samples/FPL00349.DNG
 ```
-
-单张图实测：balanced 改善了常规片和饱和片，但极端 hue-twist LUT 反而退化，守门条件因此没有通过，默认仍保持 legacy。完整数据见 `artifacts/HANDOFF_ISP_ACCURACY_REPORT.md` 与 `artifacts/accuracy/`。
 
 ## 跑测试
 
