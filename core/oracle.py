@@ -13,6 +13,7 @@ import ctypes
 import hashlib
 import os
 import platform
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -44,9 +45,9 @@ def build(force: bool = False) -> Path:
     out = _library_path()
     if out.is_file() and not force:
         return out
-    compiler = os.environ.get("CC", "clang")
+    compiler = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "clang"
     tmp = out.with_suffix(out.suffix + ".tmp")
-    cmd = [compiler, "-O2", "-shared", "-fPIC", "-o", str(tmp), str(paths.JFIT_HOST_C)]
+    cmd = [compiler, "-O2", "-shared", "-fPIC", "-o", str(tmp), str(paths.JFIT_HOST_C), "-lm"]
     subprocess.run(cmd, check=True, capture_output=True)
     tmp.replace(out)
     return out

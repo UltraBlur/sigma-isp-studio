@@ -1,5 +1,7 @@
 # SIGMA ISP Studio
 
+[![CI](https://github.com/UltraBlur/sigma-isp-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/UltraBlur/sigma-isp-studio/actions/workflows/ci.yml)
+
 [简体中文](README.zh-CN.md)
 
 Bit-exact **SIGMA fp L (firmware 3.02)** ISP simulation, an offline `.cube` → `.JFT` fitter, and
@@ -34,31 +36,48 @@ Stock SIGMA fp L firmware cannot load custom `.cube` / `.JFT` LUTs on its own. B
 
 ## Quick Start
 
+1. Clone this repository alongside its two read-only sibling reference checkouts:
+
 ```sh
-# 1. install (Python 3.12)
-uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python numpy scipy torch pytest fastapi uvicorn \
-    python-multipart rawpy pillow httpx playwright
-PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-browsers .venv/bin/python -m playwright install chromium
-
-# 2. verify everything
-PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-browsers .venv/bin/python -m pytest -v tests
-
-# 3. start the studio
-.venv/bin/python -m server --port 8791      # then open http://127.0.0.1:8791
-
-# 4. or stay on the command line
-.venv/bin/python -m fitter.cli inspect look.cube
-.venv/bin/python -m fitter.cli fit look.cube -o out/ --report --export-sd SD/
+mkdir FPL_SUP && cd FPL_SUP
+git clone https://github.com/ijigen/fpSup
+git clone https://github.com/kxms/fplsup
+git clone https://github.com/UltraBlur/sigma-isp-studio
+cd sigma-isp-studio
 ```
 
-The reference checkouts must sit next to this directory:
-
-```
+```text
 FPL_SUP/
 ├── fpSup/     # ijigen/fpSup  (jfit.c, jft.py, color.py …)   read-only
 ├── fplsup/    # kxms/fplsup   (import_jft.py, native_*.h …)  read-only
 └── sigma-isp-studio/
+```
+
+If `fpSup/` or `fplsup/` live elsewhere, set `FPSUP_DIR` and `FPLSUP_DIR`:
+
+```sh
+export FPSUP_DIR=/path/to/fpSup
+export FPLSUP_DIR=/path/to/fplsup
+```
+
+2. Install and start (Python 3.12):
+
+```sh
+# install
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -e ".[dev,raw,e2e]"
+PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-browsers .venv/bin/python -m playwright install chromium
+
+# verify everything
+PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-browsers .venv/bin/python -m pytest -v tests
+
+# start the studio (either form)
+.venv/bin/python -m server --port 8792      # then open http://127.0.0.1:8792
+.venv/bin/sigma-isp-web --port 8792
+
+# or stay on the command line
+.venv/bin/python -m fitter.cli inspect look.cube
+.venv/bin/python -m fitter.cli fit look.cube -o out/ --report --export-sd SD/
 ```
 
 ## What it does

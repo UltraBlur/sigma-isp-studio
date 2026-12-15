@@ -1,5 +1,7 @@
 # SIGMA ISP Studio
 
+[![CI](https://github.com/UltraBlur/sigma-isp-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/UltraBlur/sigma-isp-studio/actions/workflows/ci.yml)
+
 [English](README.md)
 
 一个给 **SIGMA fp L（固件 3.02）** 用的电脑端调色和 LUT 转换工具，配合 [fpLSup](https://github.com/kxms/fplsup) 使用。
@@ -48,9 +50,17 @@ SIGMA fp L 机内并没有真正的 3D LUT 硬件，fpSup / fpLSup 实际是把 
 2. 前往 **[kxms/fplsup](https://github.com/kxms/fplsup)** 仓库，按照该仓库的说明完成 SD 卡上的 `fplsup` 部署（本工具只负责电脑端拟合、调色和导出 LUT，不包含也不负责安装机内程序）。
 3. 插卡开机，确认相机里能正常打开 `系统 → fpSup → LUT Manager` 后，再把本工具导出的文件拷进 SD 卡对应目录即可。
 
-## 准备环境
+## 准备环境（快速开始）
 
-需要 Python 3.12、Clang，以及同级目录下的只读参考仓库（用来做 C 参考校验和 fp L 表格检查）：
+需要 Python 3.12、Clang/GCC，以及同级目录下的两个只读参考仓库（用来做 C 参考校验和 fp L 表格检查）：
+
+```sh
+mkdir FPL_SUP && cd FPL_SUP
+git clone https://github.com/ijigen/fpSup
+git clone https://github.com/kxms/fplsup
+git clone https://github.com/UltraBlur/sigma-isp-studio
+cd sigma-isp-studio
+```
 
 ```text
 FPL_SUP/
@@ -59,22 +69,29 @@ FPL_SUP/
 └── sigma-isp-studio/
 ```
 
+如果 `fpSup/` 或 `fplsup/` 不在同级目录，可以通过环境变量 `FPSUP_DIR` 和 `FPLSUP_DIR` 指定路径：
+
+```sh
+export FPSUP_DIR=/path/to/fpSup
+export FPLSUP_DIR=/path/to/fplsup
+```
+
 安装依赖：
 
 ```sh
-cd sigma-isp-studio
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python numpy scipy torch pytest fastapi uvicorn \
-    python-multipart rawpy pillow httpx playwright
+uv pip install --python .venv/bin/python -e ".[dev,raw,e2e]"
 .venv/bin/python -m playwright install chromium
 ```
 
 ## 启动和使用
 
-启动网页版：
+启动网页版（任选一种方式）：
 
 ```sh
 .venv/bin/python -m server --port 8792
+# 或使用安装的入口命令
+.venv/bin/sigma-isp-web --port 8792
 ```
 
 浏览器打开 `http://127.0.0.1:8792` 就能用。

@@ -4,13 +4,20 @@
 writes to them.
 """
 
+import os
 from pathlib import Path
 
 STUDIO = Path(__file__).resolve().parents[1]
 WORKSPACE = STUDIO.parent
 
-FPSUP = WORKSPACE / "fpSup"            # upstream ijigen/fpSup checkout
-FPLSUP = WORKSPACE / "fplsup"          # kxms/fplsup (fp L 3.02 port)
+
+def _env_dir(var: str, default: Path) -> Path:
+    val = os.environ.get(var, "").strip()
+    return Path(val).expanduser().resolve() if val else default
+
+
+FPSUP = _env_dir("FPSUP_DIR", WORKSPACE / "fpSup")     # upstream ijigen/fpSup checkout
+FPLSUP = _env_dir("FPLSUP_DIR", WORKSPACE / "fplsup")  # kxms/fplsup (fp L 3.02 port)
 
 JFIT_C = FPSUP / "fpSup/lut/native/jfit.c"
 JFIT_HOST_C = FPSUP / "fpSup/lut/native/host/jfit_host.c"
@@ -31,5 +38,9 @@ def require(*paths: Path) -> None:
     missing = [str(path) for path in paths if not Path(path).exists()]
     if missing:
         raise FileNotFoundError(
-            "Missing reference input(s): " + ", ".join(missing)
+            "Missing reference input(s): "
+            + ", ".join(missing)
+            + ". Ensure the read-only reference repositories are cloned alongside "
+            "sigma-isp-studio (`git clone https://github.com/ijigen/fpSup` and "
+            "`git clone https://github.com/kxms/fplsup`), or set FPSUP_DIR / FPLSUP_DIR."
         )

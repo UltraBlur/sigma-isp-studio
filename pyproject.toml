@@ -4,17 +4,19 @@ version = "1.0.0"
 description = "Bit-exact SIGMA fp / fp L ISP simulation, offline .cube -> .JFT fitting, and a WebGL2 grading studio"
 requires-python = ">=3.11"
 dependencies = [
-  "numpy>=1.26", "scipy>=1.11", "torch>=2.2", "pytest>=7.4",
+  "numpy>=1.26", "scipy>=1.11", "torch>=2.2",
   "fastapi>=0.110", "uvicorn>=0.27", "python-multipart>=0.0.9",
-  "pillow>=10", "httpx>=0.27",
+  "pillow>=10",
 ]
 
 [project.optional-dependencies]
 raw = ["rawpy>=0.19"]        # SIGMA fp L .DNG decoding
 e2e = ["playwright>=1.40"]   # M4 browser parity
+dev = ["pytest>=7.4", "ruff>=0.6", "httpx>=0.27"]
 
 [project.scripts]
 sigma-isp = "fitter.cli:main"
+sigma-isp-web = "server.__main__:main"
 
 [tool.setuptools]
 packages = ["core", "fitter", "server"]
@@ -23,3 +25,9 @@ packages = ["core", "fitter", "server"]
 testpaths = ["tests"]
 addopts = "-q"
 filterwarnings = ["ignore:__array_wrap__ must accept:DeprecationWarning"]
+markers = [
+  "unit: fast unit tests without firmware or browser",
+  "slow: full PyTorch fitting and end-to-end tests",
+  "firmware: tests requiring local SIGMA fp L 3.02 firmware images (FPL_MAIN/FPL_DATA)",
+  "browser: Playwright WebGL2 browser parity tests",
+]
