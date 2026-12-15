@@ -21,6 +21,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ijigen/fpSup
+          ref: 1a85a997bbbbc9869207fbcbfcc62b8a9373ed96
           path: fpSup
           fetch-depth: 1
 
@@ -28,6 +29,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: kxms/fplsup
+          ref: 891a31146b34cc28c68017b82b17f9e711a213fa
           path: fplsup
           fetch-depth: 1
 
